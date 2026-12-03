@@ -233,9 +233,11 @@ The full text is in **Settings → About → Privacy Policy**.
 
 #### iOS
 
-| | Support |
+| | Support / Requirement |
 |---|---|
-| **iPhone** | Supported |
+| **iOS version** | iOS 15.0 or later |
+| **RAM** | 3 GB minimum |
+| **iPhone** | Supported (tested on **iPhone 11**) |
 | **iPad** | **Not Tested** |
 | **Graphics** | Nintendo 3DS uses Vulkan (through MoltenVK) when your device supports it; PlayStation and PSP can use Vulkan too (Settings → Renderer); the other cores draw with OpenGL ES |
 | **Optional** | Game Mode on iOS 18 and later. **JIT support is coming soon.** |
@@ -270,7 +272,7 @@ Notes:
 
 - **Android:** Android 8.0+, arm64 and OpenGL ES 3.0 required. 3DS needs a flagship phone with 6 GB of RAM or more.
 - **Windows:** cores that need a Vulkan or Direct3D renderer are not supported yet, and the app does not install updates itself.
-- **iOS:** JIT support is coming soon, so Nintendo 3DS, PSP and PlayStation run on interpreters for now and are slower. **iPad has not been tested.** (If building from source, MoltenVK is not bundled and must be built and imported separately.)
+- **iOS:** Requires iOS 15.0+ and at least 3 GB RAM (tested on iPhone 11). JIT support is coming soon, so Nintendo 3DS, PSP and PlayStation run on interpreters for now and are slower. **iPad has not been tested.** (If building from source, MoltenVK is not bundled and must be built and imported separately.)
 - **All platforms:** Saturn is experimental, Sega CD isn't supported yet, and there is no camera or microphone input on DS / 3DS yet.
 
 ## BIOS & system files
