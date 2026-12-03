@@ -66,7 +66,7 @@ var K=new URLSearchParams(location.search).get("k")||"";
 (function(){
   var $=function(i){return document.getElementById(i)};
   var JUNK=/(^|\/)(\.DS_Store|Thumbs\.db|desktop\.ini|\._[^\/]*)$/i;
-  var queue=[], active=0, MAX=3, total=0, totalBytes=0, doneBytes=0, doneFiles=0, failed=0, running=false;
+  var queue=[], active=0, waiting=0, reasons={}, MAX=2, total=0, totalBytes=0, doneBytes=0, doneFiles=0, failed=0, running=false;
   var progress={};
 
   function fmt(n){if(n<1024)return n+" B";if(n<1048576)return (n/1024).toFixed(0)+" KB";if(n<1073741824)return (n/1048576).toFixed(1)+" MB";return (n/1073741824).toFixed(2)+" GB"}
@@ -92,7 +92,7 @@ var K=new URLSearchParams(location.search).get("k")||"";
   function pump(){
     while(active<MAX&&queue.length){send(queue.shift())}
     refresh();
-    if(!active&&!queue.length&&running){finish()}
+    if(!active&&!waiting&&!queue.length&&running){finish(0)}
   }
 
   function send(item){
@@ -109,13 +109,41 @@ var K=new URLSearchParams(location.search).get("k")||"";
         refresh();
       }
     };
-    x.onload=function(){
+    var settled=false;
+    function fail(status,why){
+      if(settled)return;settled=true;
       active--;delete progress[item.rel];
-      if(x.status===200){doneBytes+=item.file.size;doneFiles++;row.lastChild.textContent="done";row.lastChild.className="ok"}
-      else{failed++;row.lastChild.textContent="failed";row.lastChild.className="bad"}
+      // Connection drops, stalls and server hiccups are worth another try; refusals are not.
+      var retry=(status===0||status===408||status===500||status===502||status===503)&&(item.tries||0)<2;
+      if(retry){
+        item.tries=(item.tries||0)+1;
+        row.lastChild.textContent="retrying…";row.lastChild.className="";
+        waiting++;
+        setTimeout(function(){waiting--;queue.push(item);row.remove();pump()},1500*item.tries);
+        refresh();return;
+      }
+      failed++;
+      row.lastChild.textContent="failed";row.lastChild.className="bad";
+      row.title=why;
+      reasons[why]=1;
       pump();
+    }
+    x.onload=function(){
+      if(settled)return;
+      if(x.status===200){
+        settled=true;
+        active--;delete progress[item.rel];
+        doneBytes+=item.file.size;doneFiles++;row.lastChild.textContent="done";row.lastChild.className="ok";pump();
+      }else{
+        var why=(x.responseText||"").slice(0,160);
+        if(x.status===403)why="Wrong or expired address. Re-open the address shown in the app.";
+        else if(x.status===429)why="Too many wrong tries. Wait a minute, then reload the address from the app.";
+        else if(!why)why="The phone answered with error "+x.status+".";
+        fail(x.status,why);
+      }
     };
-    x.onerror=function(){active--;delete progress[item.rel];failed++;row.lastChild.textContent="failed";row.lastChild.className="bad";pump()};
+    x.onerror=function(){fail(0,"Lost connection to the phone. Keep the app open with the screen on, and check the address.")};
+    x.onabort=x.onerror;
     x.send(item.file);
   }
 
@@ -127,20 +155,30 @@ var K=new URLSearchParams(location.search).get("k")||"";
     $("detail").textContent=fmt(doneBytes+cur)+" of "+fmt(totalBytes);
   }
 
-  function finish(){
+  function finish(n){
     $("status").textContent="Sorting into your library…";
     var x=new XMLHttpRequest();
     x.open("POST","/finish?k="+encodeURIComponent(K));
+    function again(){
+      // The files are already on the phone: a dropped or busy answer is retried, not lost.
+      if(n<3){setTimeout(function(){finish(n+1)},2000);return true}
+      return false;
+    }
     x.onload=function(){
+      if(x.status===409&&again())return;
       running=false;
       var r={};try{r=JSON.parse(x.responseText)}catch(e){}
+      if(x.status!==200){r={warnings:[(x.responseText||"The phone could not add the games ("+x.status+").").slice(0,200)]}}
       show(r);reset();
     };
-    x.onerror=function(){running=false;$("status").textContent="Lost connection to the phone.";reset()};
+    x.onerror=function(){
+      if(again())return;
+      running=false;$("status").textContent="Lost connection to the phone.";reset();
+    };
     x.send("");
   }
 
-  function reset(){queue=[];total=0;totalBytes=0;doneBytes=0;doneFiles=0;failed=0;progress={}}
+  function reset(){reasons={};waiting=0;queue=[];total=0;totalBytes=0;doneBytes=0;doneFiles=0;failed=0;progress={}}
 
   function show(r){
     var h="<b>Transfer finished</b><ul>";
@@ -148,6 +186,7 @@ var K=new URLSearchParams(location.search).get("k")||"";
     h+="<li>"+n+" game(s) added to your library</li>";
     if(r.duplicates)h+="<li>"+r.duplicates+" already on the phone (skipped)</li>";
     if(failed)h+="<li class='bad'>"+failed+" file(s) failed to upload</li>";
+    Object.keys(reasons).forEach(function(w){h+="<li class='bad'>"+esc(w)+"</li>"});
     (r.warnings||[]).forEach(function(w){h+="<li class='bad'>"+esc(w)+"</li>"});
     if(r.ignoredCount)h+="<li>"+r.ignoredCount+" unsupported file(s) ignored: "+esc((r.ignored||[]).slice(0,4).join(", "))+(r.ignoredCount>4?"…":"")+"</li>";
     h+="</ul>";

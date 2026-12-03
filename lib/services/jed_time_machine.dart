@@ -1,6 +1,8 @@
 // lib/services/jed_time_machine.dart
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show debugPrint;
+
 import 'emulator_bridge.dart';
 import 'storage_service.dart';
 
@@ -66,7 +68,10 @@ class JedTimeMachine {
   /// How long the last snapshot took, in milliseconds (0 before the first one).
   int lastCaptureMs = 0;
 
+  static void _log(String m) => debugPrint('[jedTM] $m');
+
   Directory? _dir;
+  bool _sizeChecked = false;
   bool _busy = false;
   bool _disposed = false;
   int _seq = 0;
@@ -83,14 +88,23 @@ class JedTimeMachine {
   Future<void> init() async {
     try {
       if (await _root.exists()) await _root.delete(recursive: true);
-    } catch (_) {}
+    } catch (e) {
+      _log('could not wipe old snapshots: $e');
+    }
     final d = Directory('${_root.path}/${_safe(romName)}');
     await d.create(recursive: true);
     _dir = d;
+    _log('ready, folder ${d.path}');
     // Keep gallery apps and media scanners out of the thumbnails.
     try {
       await File('${_root.path}/.nomedia').create();
     } catch (_) {}
+    // iOS: Documents is part of iCloud / device backups. These files are throw-away.
+    if (Platform.isIOS) {
+      try {
+        await EmulatorBridge.excludeFromBackup(_root.path);
+      } catch (_) {}
+    }
   }
 
   int get totalBytes => entries.fold<int>(0, (a, e) => a + e.bytes);
@@ -98,18 +112,46 @@ class JedTimeMachine {
   /// Records the current moment. Returns true if a snapshot was stored.
   Future<bool> capture(int playSec) async {
     final dir = _dir;
-    if (dir == null || _disposed || disabled || _busy) return false;
+    if (dir == null || _disposed || disabled || _busy) {
+      _log('capture skipped: dir=${dir != null} disposed=$_disposed disabled=$disabled busy=$_busy');
+      return false;
+    }
     if (_skipTicks > 0) {
       _skipTicks--; // easing off after a slow snapshot, not a failure
+      _log('capture skipped: easing off after a slow snapshot ($_skipTicks ticks left)');
       return false;
     }
     _busy = true;
     final clock = Stopwatch()..start();
+    try {
+      // Ask the core how big one state is BEFORE writing any: a 3DS / PSP state is far over the limit,
+      // and serializing it once just to find that out costs a hitch and a memory spike (jetsam on iOS).
+      // 0 means "not known yet" (the core is still starting): ask again on the next tick.
+      if (!_sizeChecked) {
+        final size = await EmulatorBridge.stateSize();
+        if (_disposed) {
+          _busy = false;
+          return false;
+        }
+        _log('core state size = $size bytes (limit $maxStateBytes)');
+        if (size > 0) {
+          _sizeChecked = true;
+          if (size > maxStateBytes) {
+            disabledReason =
+                'jedTimeMachine is off for this game: its snapshots are too large for a phone '
+                '(${(size / (1 << 20)).toStringAsFixed(0)} MB each, limit ${maxStateBytes >> 20} MB).';
+            _busy = false;
+            return false;
+          }
+        }
+      }
+    } catch (_) {}
     final id = '${_seq++}';
     final state = File('${dir.path}/$id.state');
     final thumb = File('${dir.path}/$id.jpg');
     try {
       final ok = await EmulatorBridge.saveState(state.path);
+      _log('saveState -> $ok (${clock.elapsedMilliseconds} ms)');
       if (_disposed) {
         await _delete(state);
         return false;
@@ -137,6 +179,7 @@ class JedTimeMachine {
           maxWidth: 240,
         ).timeout(const Duration(milliseconds: 900), onTimeout: () => false);
       } catch (_) {}
+      _log('snapshot #$id stored: $len bytes at ${playSec}s of play, ${entries.length + 1} in history');
       entries.add(
         JedTimeMachineEntry(
           state: state,
@@ -150,7 +193,8 @@ class JedTimeMachine {
       if (lastCaptureMs > _slowMs) _skipTicks = lastCaptureMs > 4000 ? 3 : 1;
       await _thin();
       return true;
-    } catch (_) {
+    } catch (e) {
+      _log('capture threw: $e');
       await _delete(state);
       await _noteFailure();
       return false;
@@ -162,6 +206,7 @@ class JedTimeMachine {
   /// Counts a failed snapshot and switches the feature off after a few in a row.
   Future<void> _noteFailure() async {
     _failStreak++;
+    _log('snapshot failed ($_failStreak of $_maxFailStreak)');
     if (_failStreak >= _maxFailStreak && !disabled) {
       disabledReason = 'jedTimeMachine is off for this game: its core could not create snapshots.';
       await _clearEntries();

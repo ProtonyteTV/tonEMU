@@ -25,6 +25,9 @@ final class PpssppAssetsInstaller {
 
     private static final String MARKER = ".installed";
 
+    /** No PPSSPP font / UI asset is anywhere near this big: a larger entry is a damaged or hostile zip. */
+    private static final long MAX_ENTRY_BYTES = 64L * 1024 * 1024;
+
     static boolean isPpsspp(String coreName) {
         return coreName != null && coreName.toLowerCase(Locale.ROOT).contains("ppsspp");
     }
@@ -101,15 +104,31 @@ final class PpssppAssetsInstaller {
                     zis.closeEntry();
                     continue;
                 } else {
+                    long declared = entry.getSize(); // -1 when the zip does not say
+                    if (declared > MAX_ENTRY_BYTES) { zis.closeEntry(); continue; }
+                    if (declared > 0 && !FileUtil.hasFreeSpace(ppssppDir, declared * 2)) {
+                        throw new IOException("Not enough free storage to install PPSSPP files");
+                    }
                     File parent = outFile.getParentFile();
                     if (parent != null && !parent.exists()) parent.mkdirs();
                     // Write to a temp file and move it into place, so an interrupted import (low
                     // storage, app killed) can never leave a half-written font/asset behind.
                     File tmp = new File(outFile.getPath() + ".part");
                     try {
+                        long written = 0;
+                        boolean tooBig = false;
                         try (FileOutputStream fos = new FileOutputStream(tmp)) {
                             int n;
-                            while ((n = zis.read(buf)) > 0) fos.write(buf, 0, n);
+                            while ((n = zis.read(buf)) > 0) {
+                                written += n;
+                                if (written > MAX_ENTRY_BYTES) { tooBig = true; break; } // size was not declared
+                                fos.write(buf, 0, n);
+                            }
+                        }
+                        if (tooBig) {
+                            tmp.delete();
+                            zis.closeEntry();
+                            continue;
                         }
                         FileUtil.replace(tmp, outFile);
                     } catch (IOException e) {

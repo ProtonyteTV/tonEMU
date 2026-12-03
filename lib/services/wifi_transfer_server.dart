@@ -31,7 +31,9 @@ class WifiTransferServer extends ChangeNotifier {
   final Directory romsDir;
   final VoidCallback? onLibraryChanged;
 
-  Directory get stagingDir => Directory('${romsDir.parent.path}/wifi_incoming');
+  /// Inside the ROMs folder, so files sorted into the library are moved on one volume (instant,
+  /// also when the user picked a ROMs folder on another drive) and nothing is written next to it.
+  Directory get stagingDir => Directory('${romsDir.path}/.wifi_incoming');
 
   HttpServer? _server;
   bool _processing = false;
@@ -52,7 +54,7 @@ class WifiTransferServer extends ChangeNotifier {
   static const int maxFileBytes = 8 << 30;
 
   /// A transfer that sends nothing for this long is dropped.
-  static const Duration stallTimeout = Duration(seconds: 60);
+  static const Duration stallTimeout = Duration(seconds: 120);
 
   /// Wrong-code requests tolerated per address before it is blocked for [blockFor].
   static const int _maxBadTries = 8;
@@ -104,6 +106,17 @@ class WifiTransferServer extends ChangeNotifier {
   List<WifiAddress> addresses = const [];
   String? error;
 
+  /// Why the most recent upload was refused or failed (shown in the app, sent to the browser).
+  String? lastError;
+
+  /// Tip shown while waiting, for problems the app cannot detect itself.
+  static String? get platformHint => Platform.isWindows
+      ? 'If the other device cannot open the address, allow tonEMU through Windows '
+            'Firewall on Private networks.'
+      : null;
+
+  Timer? _netTimer;
+
   /// Files currently being received: relative path -> (received, total) bytes.
   final Map<String, ({int received, int total})> active = {};
   int filesReceived = 0;
@@ -122,6 +135,7 @@ class WifiTransferServer extends ChangeNotifier {
     error = null;
     token = _newToken();
     lastSummary = null;
+    lastError = null;
     filesReceived = 0;
     bytesReceived = 0;
     active.clear();
@@ -154,7 +168,13 @@ class WifiTransferServer extends ChangeNotifier {
         return;
       }
       _server = server;
+      server.autoCompress = false;
+      server.idleTimeout = const Duration(minutes: 5);
       server.listen(_handle, onError: (_) {});
+      // Wi-Fi can change while the screen is open (roaming, hotspot toggled): keep the shown
+      // address in step instead of leaving a dead one on screen.
+      _netTimer?.cancel();
+      _netTimer = Timer.periodic(const Duration(seconds: 5), (_) => _refreshAddresses());
     } catch (e) {
       error = 'Could not start the transfer server: $e';
     }
@@ -162,6 +182,8 @@ class WifiTransferServer extends ChangeNotifier {
   }
 
   Future<void> stop() async {
+    _netTimer?.cancel();
+    _netTimer = null;
     final s = _server;
     _server = null;
     active.clear();
@@ -180,6 +202,8 @@ class WifiTransferServer extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _netTimer?.cancel();
+    _netTimer = null;
     final s = _server;
     _server = null;
     s?.close(force: true);
@@ -203,6 +227,18 @@ class WifiTransferServer extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> _refreshAddresses() async {
+    if (_server == null || _disposed) return;
+    final now = await localAddresses();
+    if (_server == null || _disposed || now.isEmpty) return;
+    final same =
+        now.length == addresses.length &&
+        [for (var i = 0; i < now.length; i++) now[i].ip == addresses[i].ip].every((e) => e);
+    if (same) return;
+    addresses = now;
+    notifyListeners();
+  }
+
   // ───────── network addresses ─────────
 
   static bool _isPrivate(String ip) {
@@ -212,7 +248,16 @@ class WifiTransferServer extends ChangeNotifier {
     return n >= 16 && n <= 31;
   }
 
+  /// Adapters that exist on the machine but cannot be reached from another device on the LAN:
+  /// mobile data, VPNs and tunnels, VM / container / WSL switches, Bluetooth, Wi-Fi Direct.
+  static final RegExp _unreachable = RegExp(
+    r'rmnet|ccmni|dummy|tun\d*$|tap|ppp|^lo$|loopback|v4-|clat|p2p|'
+    r'vethernet|virtualbox|vmware|vmnet|hyper-v|wsl|docker|veth|br-|'
+    r'bluetooth|tailscale|zerotier|hamachi|wireguard|wg\d|npcap|isatap|teredo',
+  );
+
   /// Non-loopback IPv4 addresses on Wi-Fi / hotspot / ethernet, most likely one first.
+  /// Android names the Wi-Fi adapter wlan0; Windows calls it "Wi-Fi" or "Wireless ...".
   static Future<List<WifiAddress>> localAddresses() async {
     final out = <({WifiAddress a, int rank})>[];
     try {
@@ -223,14 +268,20 @@ class WifiTransferServer extends ChangeNotifier {
       );
       for (final i in ifaces) {
         final name = i.name.toLowerCase();
-        // mobile data / VPN / virtual interfaces can't be reached from a PC
-        if (RegExp(r'rmnet|ccmni|dummy|tun|ppp|lo$|v4-|clat').hasMatch(name)) {
-          continue;
-        }
+        if (_unreachable.hasMatch(name)) continue;
         for (final addr in i.addresses) {
           if (!_isPrivate(addr.address)) continue;
-          final wifi = name.startsWith('wlan') || name.startsWith('swlan');
-          final hotspot = name.startsWith('ap') || name.contains('softap');
+          final wifi =
+              name.startsWith('wlan') ||
+              name.startsWith('swlan') ||
+              name.contains('wi-fi') ||
+              name.contains('wifi') ||
+              name.contains('wireless') ||
+              name.contains('wlan');
+          final hotspot =
+              name.startsWith('ap') ||
+              name.contains('softap') ||
+              name.contains('local area connection*'); // Windows mobile hotspot
           final rank = wifi ? 0 : (hotspot ? 1 : 2);
           out.add((a: WifiAddress(i.name, addr.address), rank: rank));
         }
@@ -287,6 +338,41 @@ class WifiTransferServer extends ChangeNotifier {
     }
   }
 
+  /// Answers with a short plain-text reason the browser page shows next to "failed".
+  Future<void> _reply(HttpRequest req, int status, String reason) async {
+    lastError = reason;
+    _tick(force: true);
+    try {
+      req.response.statusCode = status;
+      req.response.headers.contentType = ContentType.text;
+      req.response.write(reason);
+      await req.response.close();
+    } catch (_) {}
+  }
+
+  static (int, String) _classify(Object e) {
+    if (e is TimeoutException) {
+      return (408, 'The phone stopped receiving data. Keep its screen on and stay on Wi-Fi.');
+    }
+    if (e is FileSystemException) {
+      if (e.message == 'upload too large') return (413, 'File is too large.');
+      final code = e.osError?.errorCode;
+      // 28 ENOSPC (Android / Linux), 112 ERROR_DISK_FULL and 39 ERROR_HANDLE_DISK_FULL (Windows)
+      if (code == 28 || code == 112 || code == 39) {
+        return (507, 'Not enough free storage space on the receiving device.');
+      }
+      // 13 EACCES, 5 ERROR_ACCESS_DENIED
+      if (code == 13 || code == 5) {
+        return (500, 'Permission denied writing to the library folder.');
+      }
+      return (500, 'Could not write the file: ${e.message}');
+    }
+    if (e is HttpException || e is SocketException) {
+      return (400, 'The connection was interrupted.');
+    }
+    return (500, 'Unexpected error: $e');
+  }
+
   /// Turns a browser path like "Game/sce_sys/param.sfo" into a safe relative path, or null.
   static String? cleanRelativePath(String raw) {
     final parts = <String>[];
@@ -294,6 +380,15 @@ class WifiTransferServer extends ChangeNotifier {
       seg = seg.replaceAll(RegExp(r'[\x00-\x1F:*?"<>|]'), '_').trim();
       if (seg.isEmpty || seg == '.') continue;
       if (seg == '..') return null;
+      // Windows cannot create names that end in a dot or are device names (CON, NUL, COM1...).
+      seg = seg.replaceAll(RegExp(r'[. ]+$'), '');
+      if (seg.isEmpty) continue;
+      if (RegExp(
+        r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$',
+        caseSensitive: false,
+      ).hasMatch(seg)) {
+        seg = '_$seg';
+      }
       parts.add(seg);
     }
     if (parts.isEmpty || parts.length > 40) return null;
@@ -303,17 +398,23 @@ class WifiTransferServer extends ChangeNotifier {
   Future<void> _upload(HttpRequest req) async {
     final rel = cleanRelativePath(req.uri.queryParameters['path'] ?? '');
     if (rel == null) {
-      req.response.statusCode = HttpStatus.badRequest;
-      await req.response.close();
+      await req.drain<void>().catchError((_) {});
+      await _reply(req, HttpStatus.badRequest, 'The file path is not allowed (too deep or unsafe).');
       return;
     }
     if (req.contentLength > maxFileBytes) {
-      req.response.statusCode = HttpStatus.requestEntityTooLarge;
-      await req.response.close();
+      await _reply(req, HttpStatus.requestEntityTooLarge, 'File is too large.');
       return;
     }
     final target = File('${stagingDir.path}/$rel');
-    await target.parent.create(recursive: true);
+    try {
+      await target.parent.create(recursive: true);
+    } catch (e) {
+      final (code, why) = _classify(e);
+      await req.drain<void>().catchError((_) {});
+      await _reply(req, code, why);
+      return;
+    }
     // Unique per request: a retried upload must never share a file with the old, still-writing one.
     final part = File(
       '${target.path}.${DateTime.now().microsecondsSinceEpoch}.part',
@@ -339,23 +440,34 @@ class WifiTransferServer extends ChangeNotifier {
       );
       await sink.flush();
       await sink.close();
-      if (await target.exists()) await target.delete();
-      await part.rename(target.path);
+      try {
+        await part.rename(target.path); // replaces an existing file on Android and Windows
+      } on FileSystemException {
+        if (await target.exists()) await target.delete();
+        await part.rename(target.path);
+      }
       filesReceived++;
+      lastError = null;
       req.response.statusCode = HttpStatus.ok;
-    } catch (_) {
+    } catch (e) {
       try {
         await sink.close();
       } catch (_) {}
       try {
         await part.delete();
       } catch (_) {}
-      req.response.statusCode = HttpStatus.internalServerError;
+      final (code, why) = _classify(e);
+      lastError = why;
+      req.response.statusCode = code;
+      req.response.headers.contentType = ContentType.text;
+      req.response.write(why);
     } finally {
       active.remove(rel);
       _tick(force: true);
     }
-    await req.response.close();
+    try {
+      await req.response.close();
+    } catch (_) {}
   }
 
   Future<void> _finish(HttpRequest req) async {
@@ -374,9 +486,9 @@ class WifiTransferServer extends ChangeNotifier {
       req.response.write(jsonEncode(summary.toJson()));
       await req.response.close();
       if (summary.total > 0) onLibraryChanged?.call();
-    } catch (_) {
-      req.response.statusCode = HttpStatus.internalServerError;
-      await req.response.close();
+    } catch (e) {
+      final (code, why) = _classify(e);
+      await _reply(req, code, 'Could not add the games to the library: $why');
     } finally {
       _processing = false;
       _tick(force: true);

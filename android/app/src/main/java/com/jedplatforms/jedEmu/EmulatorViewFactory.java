@@ -36,6 +36,7 @@ import io.flutter.plugin.platform.PlatformViewFactory;
 public class EmulatorViewFactory extends PlatformViewFactory {
     private final FlutterActivity activity;
     @Nullable private GameSession current;
+    @Nullable private Runnable onCurrentReleased;
 
     public EmulatorViewFactory(FlutterActivity activity) {
         super(StandardMessageCodec.INSTANCE);
@@ -43,6 +44,9 @@ public class EmulatorViewFactory extends PlatformViewFactory {
     }
 
     @Nullable GameSession getCurrent() { return current; }
+
+    /** Called (on the main thread) whenever the running game goes away, however it ended. */
+    void setOnCurrentReleased(@Nullable Runnable r) { onCurrentReleased = r; }
 
     @Nullable GameSession getReadySession() {
         return (current != null && current.isReady()) ? current : null;
@@ -57,6 +61,7 @@ public class EmulatorViewFactory extends PlatformViewFactory {
         if (current == session) {
             current = null;
             activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            if (onCurrentReleased != null) onCurrentReleased.run();
         }
     }
 

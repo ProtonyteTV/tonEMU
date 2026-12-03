@@ -1,15 +1,35 @@
 // lib/screens/general_settings_screen.dart
+import 'dart:io' show Platform;
 import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/app_settings.dart';
+import '../services/keyboard_bindings.dart';
 import '../services/theme_service.dart';
 import '../widgets/fold_support.dart';
 import '../widgets/settings_kit.dart';
+import 'keyboard_settings_screen.dart';
 
-/// iOS-styled app-wide settings: appearance, video & audio, touch controls, gamepad and saves.
+/// The four app-wide settings pages, each opened from Settings > General.
+/// One topic per page, so every option has an obvious home:
+///  - appearance: theme, style, foldable layout
+///  - video:      picture and sound
+///  - controls:   touch buttons, gamepad, keyboard
+///  - play:       what happens when a game starts, how it is saved, and while you play
+enum SettingsPage {
+  appearance('Appearance'),
+  video('Video & Audio'),
+  controls('Controls'),
+  play('Play & Saves');
+
+  final String title;
+  const SettingsPage(this.title);
+}
+
 class GeneralSettingsScreen extends StatefulWidget {
-  const GeneralSettingsScreen({super.key});
+  const GeneralSettingsScreen({super.key, this.page = SettingsPage.appearance});
+
+  final SettingsPage page;
 
   @override
   State<GeneralSettingsScreen> createState() => _GeneralSettingsScreenState();
@@ -18,6 +38,7 @@ class GeneralSettingsScreen extends StatefulWidget {
 class _GeneralSettingsScreenState extends State<GeneralSettingsScreen> {
   final AppSettings _s = AppSettings.instance;
   bool _loaded = false;
+  SettingsPage get _page => widget.page;
 
   static const _blue = Color(0xFF007AFF);
   static const _purple = Color(0xFF5856D6);
@@ -47,21 +68,29 @@ class _GeneralSettingsScreenState extends State<GeneralSettingsScreen> {
   }
 
   String _filterHint(VideoFilter f) => switch (f) {
-    VideoFilter.none => 'Raw picture, no post-processing.',
-    VideoFilter.sharp => 'Crisp edges when the picture is scaled up.',
-    VideoFilter.crt => 'Old-TV look with scanlines.',
-    VideoFilter.lcd => 'Handheld LCD pixel grid.',
+    VideoFilter.none => 'Raw picture, no post-processing',
+    VideoFilter.sharp => 'Crisp edges when the picture is scaled up',
+    VideoFilter.crt => 'Old-TV look with scanlines',
+    VideoFilter.lcd => 'Handheld LCD pixel grid',
+  };
+
+  String get _resetText => switch (_page) {
+    SettingsPage.video =>
+      'Video filter, picture height and audio go back to their defaults.',
+    SettingsPage.controls =>
+      'Touch, gamepad and hotkey options go back to their defaults. '
+          'Keyboard keys are not changed.',
+    SettingsPage.play =>
+      'Auto-save, resume, pause and fast-forward options go back to their defaults.',
+    SettingsPage.appearance => '',
   };
 
   Future<void> _confirmReset() async {
     final ok = await showCupertinoDialog<bool>(
       context: context,
       builder: (ctx) => CupertinoAlertDialog(
-        title: const Text('Reset Display & Controls?'),
-        content: const Text(
-          'Video, touch, controller and save options go back to their defaults. '
-          'Theme, player profile and per-core options are not changed.',
-        ),
+        title: Text('Reset ${_page.title}?'),
+        content: Text(_resetText),
         actions: [
           CupertinoDialogAction(
             onPressed: () => Navigator.pop(ctx, false),
@@ -77,33 +106,341 @@ class _GeneralSettingsScreenState extends State<GeneralSettingsScreen> {
     );
     if (ok != true) return;
     _change(() {
-      _s.filter = VideoFilter.none;
-      _s.portraitMaxHeight = 0.62;
-      _s.lowLatencyAudio = false;
-      _s.opacity = 1.0;
-      _s.haptics = true;
-      _s.autoHideTouch = true;
-      _s.swapAB = false;
-      _s.swapXY = false;
-      _s.deadzone = 0.12;
-      _s.comboHotkeys = false;
-      _s.autoSaveOnQuit = true;
-      _s.resumeMode = ResumeMode.smart;
-      _s.pauseOnDisconnect = true;
-      _s.pauseOnLeave = true;
-      _s.fastForwardSpeed = 2;
-      _s.autoSaveMinutes = 0;
-      _s.breakReminderMinutes = 0;
-      _s.jedTimeMachineSeconds = 30;
-      _s.screenshotToGallery = false;
-      _s.showStats = true;
-      _s.showRecent = true;
-      _s.showFavorites = true;
-      _s.showMostPlayed = true;
-      _s.showNewAdditions = true;
-      _s.downloadCoverArt = true;
+      switch (_page) {
+        case SettingsPage.appearance:
+          break;
+        case SettingsPage.video:
+          _s.filter = VideoFilter.none;
+          _s.portraitMaxHeight = 0.62;
+          _s.lowLatencyAudio = false;
+        case SettingsPage.controls:
+          _s.opacity = 1.0;
+          _s.haptics = true;
+          _s.autoHideTouch = true;
+          _s.swapAB = false;
+          _s.swapXY = false;
+          _s.swapABPsx = false;
+          _s.deadzone = 0.12;
+          _s.comboHotkeys = false;
+        case SettingsPage.play:
+          _s.resumeMode = ResumeMode.smart;
+          _s.autoSaveOnQuit = true;
+          _s.autoSaveMinutes = 0;
+          _s.jedTimeMachineSeconds = 30;
+          _s.screenshotToGallery = false;
+          _s.fastForwardSpeed = 2;
+          _s.breakReminderMinutes = 0;
+          _s.pauseOnDisconnect = true;
+          _s.pauseOnLeave = true;
+      }
     });
   }
+
+  // ───────────────────────── pages ─────────────────────────
+
+  List<Widget> _appearance() => [
+    SettingsGroup(
+      title: 'Theme',
+      dividerIndent: 16,
+      children: [
+        _ThemePicker(
+          mode: ThemeService.instance.mode,
+          onChanged: ThemeService.instance.setMode,
+        ),
+        SettingsSegmentedRow<AppStyle>(
+          icon: CupertinoIcons.paintbrush_fill,
+          color: _pink,
+          title: 'Style',
+          subtitle: switch (ThemeService.instance.style) {
+            AppStyle.dot => 'Monochrome, dot-matrix type, red accent',
+            AppStyle.classic => 'The original tonEMU look',
+          },
+          value: ThemeService.instance.style,
+          options: {for (final s in AppStyle.values) s: s.label},
+          onChanged: ThemeService.instance.setStyle,
+        ),
+      ],
+    ),
+    if (!isDesktopPlatform)
+      SettingsGroup(
+        title: 'Foldable phones',
+        children: [
+          ValueListenableBuilder<bool>(
+            valueListenable: FoldShell.enabled,
+            builder: (_, on, _) => SettingsSwitchRow(
+              icon: CupertinoIcons.device_phone_portrait,
+              color: _teal,
+              title: 'Fold & flip layout',
+              subtitle: 'Keeps screens clear of the crease',
+              value: on,
+              onChanged: FoldShell.setEnabled,
+            ),
+          ),
+        ],
+      ),
+  ];
+
+  List<Widget> _video() => [
+    SettingsGroup(
+      title: 'Picture',
+      footer: 'You can also change the filter from the in-game menu.',
+      children: [
+        SettingsSegmentedRow<VideoFilter>(
+          icon: CupertinoIcons.sparkles,
+          color: _purple,
+          title: 'Video filter',
+          subtitle: _filterHint(_s.filter),
+          value: _s.filter,
+          options: {for (final f in VideoFilter.values) f: f.label},
+          onChanged: (f) => _change(() => _s.filter = f),
+        ),
+        if (!isDesktopPlatform)
+          SettingsSliderRow(
+            icon: CupertinoIcons.device_phone_portrait,
+            color: _teal,
+            title: 'Portrait picture height',
+            subtitle: 'How much of the screen the game may use',
+            value: _s.portraitMaxHeight,
+            min: 0.30,
+            max: 0.80,
+            divisions: 10,
+            format: (v) => '${(v * 100).round()}%',
+            onChanged: (v) => _change(() => _s.portraitMaxHeight = v),
+          ),
+        if (!isDesktopPlatform)
+          _PortraitPreviewRow(fraction: _s.portraitMaxHeight),
+      ],
+    ),
+    SettingsGroup(
+      title: 'Sound',
+      children: [
+        SettingsSwitchRow(
+          icon: CupertinoIcons.speaker_2_fill,
+          color: _pink,
+          title: 'Low-latency audio',
+          subtitle: 'Less delay; may crackle on slow devices',
+          value: _s.lowLatencyAudio,
+          onChanged: (v) => _change(() => _s.lowLatencyAudio = v),
+        ),
+      ],
+    ),
+  ];
+
+  List<Widget> _controlsPage() => [
+    if (!isDesktopPlatform)
+      SettingsGroup(
+        title: 'On-screen Buttons',
+        children: [
+          SettingsSliderRow(
+            icon: CupertinoIcons.circle_lefthalf_fill,
+            color: _blue,
+            title: 'Button opacity',
+            subtitle: 'How visible the buttons are',
+            value: _s.opacity,
+            min: 0.2,
+            max: 1.0,
+            divisions: 8,
+            format: (v) => '${(v * 100).round()}%',
+            preview: _ButtonsPreview(opacity: _s.opacity),
+            onChanged: (v) => _change(() => _s.opacity = v),
+          ),
+          SettingsSwitchRow(
+            icon: CupertinoIcons.waveform_path,
+            color: _indigo,
+            title: 'Haptic feedback',
+            subtitle: 'Vibrate lightly on button press',
+            value: _s.haptics,
+            onChanged: (v) => _change(() => _s.haptics = v),
+          ),
+          SettingsSwitchRow(
+            icon: CupertinoIcons.eye_slash_fill,
+            color: _gray,
+            title: 'Hide when a gamepad is connected',
+            value: _s.autoHideTouch,
+            onChanged: (v) => _change(() => _s.autoHideTouch = v),
+          ),
+        ],
+      ),
+    SettingsGroup(
+      title: 'Gamepad',
+      footer: 'Swaps apply to gamepad, keyboard and on-screen buttons. '
+          'PS1 and PSP games also have their own ✕ / ○ swap in the in-game menu.',
+      children: [
+        SettingsSwitchRow(
+          icon: CupertinoIcons.arrow_right_arrow_left,
+          color: kSettingsOk,
+          title: 'Swap A / B',
+          subtitle: 'For pads with Nintendo-style labels',
+          value: _s.swapAB,
+          onChanged: (v) => _change(() => _s.swapAB = v),
+        ),
+        SettingsSwitchRow(
+          icon: CupertinoIcons.arrow_right_arrow_left,
+          color: kSettingsWarn,
+          title: 'Swap X / Y',
+          value: _s.swapXY,
+          onChanged: (v) => _change(() => _s.swapXY = v),
+        ),
+        SettingsSliderRow(
+          icon: CupertinoIcons.dot_radiowaves_left_right,
+          color: _teal,
+          title: 'Stick deadzone',
+          subtitle: 'Ignore small stick movements',
+          value: _s.deadzone,
+          min: 0.0,
+          max: 0.5,
+          divisions: 25,
+          format: (v) => '${(v * 100).round()}%',
+          onChanged: (v) => _change(() => _s.deadzone = v),
+        ),
+      ],
+    ),
+    SettingsGroup(
+      title: 'Hotkeys',
+      footer: _s.comboHotkeys
+          ? 'Hold Select, then press: Start = menu, R1 = quick save, '
+                'L1 = quick load, Y = fast-forward, X = next save slot, '
+                'R3 = screenshot, L3 = mute.'
+          : 'Open the menu, quick save/load and fast-forward straight from your controller.',
+      children: [
+        SettingsSwitchRow(
+          icon: CupertinoIcons.command,
+          color: _purple,
+          title: 'Controller combo hotkeys',
+          subtitle: 'Select + another button',
+          value: _s.comboHotkeys,
+          onChanged: (v) => _change(() => _s.comboHotkeys = v),
+        ),
+      ],
+    ),
+    if (KeyboardBindings.supported)
+      SettingsGroup(
+        title: 'Keyboard & Mouse',
+        footer: 'Left-click works as the touch screen on DS and 3DS games.',
+        children: [
+          SettingsRow(
+            icon: CupertinoIcons.keyboard,
+            color: _blue,
+            title: 'Keyboard controls',
+            subtitle: 'Pick a key for every button and hotkey',
+            onTap: () => Navigator.of(context).push(
+              CupertinoPageRoute<void>(
+                builder: (_) => const KeyboardSettingsScreen(),
+              ),
+            ),
+          ),
+        ],
+      ),
+  ];
+
+  List<Widget> _play() => [
+    SettingsGroup(
+      title: 'Starting a Game',
+      children: [
+        SettingsSegmentedRow<ResumeMode>(
+          icon: CupertinoIcons.play_circle_fill,
+          color: kSettingsOk,
+          title: 'If the game has an auto-save',
+          subtitle: switch (_s.resumeMode) {
+            ResumeMode.smart =>
+              'Jumps back in, with a few seconds to choose "Start over". '
+                  'Long-press a game for "Start Fresh".',
+            ResumeMode.ask => 'Asks every time',
+            ResumeMode.fresh => 'Always starts from the beginning',
+          },
+          value: _s.resumeMode,
+          options: const {
+            ResumeMode.smart: 'Continue',
+            ResumeMode.ask: 'Ask me',
+            ResumeMode.fresh: 'New game',
+          },
+          onChanged: (v) => _change(() => _s.resumeMode = v),
+        ),
+      ],
+    ),
+    SettingsGroup(
+      title: 'Saving',
+      children: [
+        SettingsSwitchRow(
+          icon: CupertinoIcons.tray_arrow_down_fill,
+          color: _blue,
+          title: 'Auto-save on quit',
+          subtitle: 'Save a state when you leave a game',
+          value: _s.autoSaveOnQuit,
+          onChanged: (v) => _change(() => _s.autoSaveOnQuit = v),
+        ),
+        SettingsSegmentedRow<int>(
+          icon: CupertinoIcons.timer,
+          color: _teal,
+          title: 'Auto-save while playing',
+          subtitle: 'Refresh the auto-save every so often',
+          value: _s.autoSaveMinutes,
+          options: const {0: 'Off', 2: '2 min', 5: '5 min', 10: '10 min'},
+          onChanged: (v) => _change(() => _s.autoSaveMinutes = v),
+        ),
+        SettingsSegmentedRow<int>(
+          icon: CupertinoIcons.time,
+          color: _teal,
+          title: 'jedTimeMachine',
+          subtitle: 'Rewind to any moment of the last minutes of play '
+              'from the in-game menu. Turn off for games with huge saves.',
+          value: _s.jedTimeMachineSeconds,
+          options: const {0: 'Off', 15: '15 s', 30: '30 s', 60: '60 s'},
+          onChanged: (v) => _change(() => _s.jedTimeMachineSeconds = v),
+        ),
+        SettingsSwitchRow(
+          icon: CupertinoIcons.photo_fill,
+          color: _pink,
+          title: Platform.isIOS ? 'Screenshots to Photos' : 'Screenshots to Gallery',
+          subtitle: Platform.isIOS
+              ? 'Also save screenshots to your Photos library'
+              : 'Also copy screenshots to Pictures/tonEMU',
+          value: _s.screenshotToGallery,
+          onChanged: (v) => _change(() => _s.screenshotToGallery = v),
+        ),
+      ],
+    ),
+    SettingsGroup(
+      title: 'While Playing',
+      footer: 'When paused, press A or B to continue.',
+      children: [
+        SettingsSegmentedRow<int>(
+          icon: CupertinoIcons.forward_fill,
+          color: _blue,
+          title: 'Fast-forward speed',
+          subtitle: 'For the fast-forward button and hotkey',
+          value: _s.fastForwardSpeed,
+          options: const {2: '2x', 3: '3x', 4: '4x'},
+          onChanged: (v) => _change(() => _s.fastForwardSpeed = v),
+        ),
+        SettingsSwitchRow(
+          icon: CupertinoIcons.pause_circle_fill,
+          color: kSettingsWarn,
+          title: 'Pause when leaving the game',
+          subtitle: 'When you switch apps or pull down notifications',
+          value: _s.pauseOnLeave,
+          onChanged: (v) => _change(() => _s.pauseOnLeave = v),
+        ),
+        SettingsSwitchRow(
+          icon: CupertinoIcons.pause_circle_fill,
+          color: kSettingsWarn,
+          title: 'Pause when a device disconnects',
+          subtitle: 'Controller or headphones',
+          value: _s.pauseOnDisconnect,
+          onChanged: (v) => _change(() => _s.pauseOnDisconnect = v),
+        ),
+        SettingsSegmentedRow<int>(
+          icon: CupertinoIcons.hourglass,
+          color: _purple,
+          title: 'Break reminder',
+          subtitle: 'A gentle note after this long in one session',
+          value: _s.breakReminderMinutes,
+          options: const {0: 'Off', 30: '30 min', 60: '1 h', 90: '1.5 h'},
+          onChanged: (v) => _change(() => _s.breakReminderMinutes = v),
+        ),
+      ],
+    ),
+  ];
 
   @override
   Widget build(BuildContext context) {
@@ -115,9 +452,9 @@ class _GeneralSettingsScreenState extends State<GeneralSettingsScreen> {
         appBar: AppBar(
           backgroundColor: c.pageBg,
           centerTitle: true,
-          title: const Text(
-            'Display & Controls',
-            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
+          title: Text(
+            _page.title,
+            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
           ),
         ),
         body: !_loaded
@@ -127,6 +464,12 @@ class _GeneralSettingsScreenState extends State<GeneralSettingsScreen> {
                 builder: (context, _) {
                   // Landscape / tablet: two columns, and keep clear of notches & the nav bar.
                   final wide = MediaQuery.sizeOf(context).width >= 720;
+                  final groups = switch (_page) {
+                    SettingsPage.appearance => _appearance(),
+                    SettingsPage.video => _video(),
+                    SettingsPage.controls => _controlsPage(),
+                    SettingsPage.play => _play(),
+                  };
                   return SafeArea(
                     top: false,
                     child: Center(
@@ -144,323 +487,21 @@ class _GeneralSettingsScreenState extends State<GeneralSettingsScreen> {
                             16,
                             wide ? 24 : 40,
                           ),
-                          children: _arrange(wide, [
-                            // ── Appearance ──
-                            SettingsGroup(
-                              title: 'Appearance',
-                              dividerIndent: 16,
-                              children: [
-                                _ThemePicker(
-                                  mode: ThemeService.instance.mode,
-                                  onChanged: ThemeService.instance.setMode,
-                                ),
-                                SettingsSegmentedRow<AppStyle>(
-                                  icon: CupertinoIcons.paintbrush_fill,
-                                  color: _pink,
-                                  title: 'Style',
-                                  subtitle: switch (ThemeService
-                                      .instance
-                                      .style) {
-                                    AppStyle.dot =>
-                                      'Monochrome, dot-matrix type, red accent',
-                                    AppStyle.classic =>
-                                      'The original tonEMU look',
-                                  },
-                                  value: ThemeService.instance.style,
-                                  options: {
-                                    for (final s in AppStyle.values) s: s.label,
-                                  },
-                                  onChanged: ThemeService.instance.setStyle,
-                                ),
-                                ValueListenableBuilder<bool>(
-                                  valueListenable: FoldShell.enabled,
-                                  builder: (_, on, _) => SettingsSwitchRow(
-                                    icon: CupertinoIcons.device_phone_portrait,
-                                    color: _teal,
-                                    title: 'Fold & flip layout',
-                                    subtitle: 'Keeps screens clear of the crease on foldable phones',
-                                    value: on,
-                                    onChanged: FoldShell.setEnabled,
+                          children: [
+                            ..._arrange(wide, groups),
+                            if (_page != SettingsPage.appearance)
+                              SettingsGroup(
+                                dividerIndent: 16,
+                                children: [
+                                  SettingsRow(
+                                    title: 'Reset ${_page.title} to defaults',
+                                    danger: true,
+                                    chevron: false,
+                                    onTap: _confirmReset,
                                   ),
-                                ),
-                              ],
-                            ),
-
-                            // ── Video & Audio ──
-                            SettingsGroup(
-                              title: 'Video & Audio',
-                              footer: 'Filter changes apply to the next game you start.',
-                              children: [
-                                SettingsSegmentedRow<VideoFilter>(
-                                  icon: CupertinoIcons.sparkles,
-                                  color: _purple,
-                                  title: 'Video filter',
-                                  subtitle: _filterHint(_s.filter),
-                                  value: _s.filter,
-                                  options: {
-                                    for (final f in VideoFilter.values)
-                                      f: f.label,
-                                  },
-                                  onChanged: (f) =>
-                                      _change(() => _s.filter = f),
-                                ),
-                                SettingsSliderRow(
-                                  icon: CupertinoIcons.device_phone_portrait,
-                                  color: _teal,
-                                  title: 'Portrait picture height',
-                                  subtitle:
-                                      'Share of the screen the game may use',
-                                  value: _s.portraitMaxHeight,
-                                  min: 0.30,
-                                  max: 0.80,
-                                  divisions: 10,
-                                  format: (v) => '${(v * 100).round()}%',
-                                  onChanged: (v) =>
-                                      _change(() => _s.portraitMaxHeight = v),
-                                ),
-                                _PortraitPreviewRow(
-                                  fraction: _s.portraitMaxHeight,
-                                ),
-                                SettingsSegmentedRow<int>(
-                                  icon: CupertinoIcons.forward_fill,
-                                  color: _blue,
-                                  title: 'Fast-forward speed',
-                                  subtitle: 'Used by the fast-forward button and hotkey',
-                                  value: _s.fastForwardSpeed,
-                                  options: const {2: '2x', 3: '3x', 4: '4x'},
-                                  onChanged: (v) =>
-                                      _change(() => _s.fastForwardSpeed = v),
-                                ),
-                                SettingsSwitchRow(
-                                  icon: CupertinoIcons.speaker_2_fill,
-                                  color: _pink,
-                                  title: 'Low-latency audio',
-                                  subtitle:
-                                      'Less delay; may crackle on slow devices',
-                                  value: _s.lowLatencyAudio,
-                                  onChanged: (v) =>
-                                      _change(() => _s.lowLatencyAudio = v),
-                                ),
-                              ],
-                            ),
-
-                            // ── Touch controls ──
-                            SettingsGroup(
-                              title: 'Touch Controls',
-                              children: [
-                                SettingsSliderRow(
-                                  icon: CupertinoIcons.circle_lefthalf_fill,
-                                  color: _blue,
-                                  title: 'Button opacity',
-                                  subtitle:
-                                      'How visible the on-screen buttons are',
-                                  value: _s.opacity,
-                                  min: 0.2,
-                                  max: 1.0,
-                                  divisions: 8,
-                                  format: (v) => '${(v * 100).round()}%',
-                                  preview: _ButtonsPreview(opacity: _s.opacity),
-                                  onChanged: (v) =>
-                                      _change(() => _s.opacity = v),
-                                ),
-                                SettingsSwitchRow(
-                                  icon: CupertinoIcons.waveform_path,
-                                  color: _indigo,
-                                  title: 'Haptic feedback',
-                                  subtitle: 'Vibrate lightly on button press',
-                                  value: _s.haptics,
-                                  onChanged: (v) =>
-                                      _change(() => _s.haptics = v),
-                                ),
-                                SettingsSwitchRow(
-                                  icon: CupertinoIcons.eye_slash_fill,
-                                  color: _gray,
-                                  title: 'Hide when gamepad connected',
-                                  subtitle: 'Auto-hide the on-screen buttons',
-                                  value: _s.autoHideTouch,
-                                  onChanged: (v) =>
-                                      _change(() => _s.autoHideTouch = v),
-                                ),
-                              ],
-                            ),
-
-                            // ── Physical controller ──
-                            SettingsGroup(
-                              title: 'Physical Controller',
-                              footer: _s.comboHotkeys
-                                  ? 'Hold Select, then press: Start = menu, R1 = quick save, '
-                                        'L1 = quick load, Y = fast-forward, X = next save slot, '
-                                        'R3 = screenshot, L3 = mute.'
-                                  : 'Turn on combo hotkeys to open the menu, quick save/load '
-                                        'and fast-forward straight from your controller.',
-                              children: [
-                                SettingsSwitchRow(
-                                  icon: CupertinoIcons.arrow_right_arrow_left,
-                                  color: kSettingsOk,
-                                  title: 'Swap A / B',
-                                  subtitle:
-                                      'For pads with Nintendo-style labels',
-                                  value: _s.swapAB,
-                                  onChanged: (v) =>
-                                      _change(() => _s.swapAB = v),
-                                ),
-                                SettingsSwitchRow(
-                                  icon: CupertinoIcons.arrow_right_arrow_left,
-                                  color: kSettingsWarn,
-                                  title: 'Swap X / Y',
-                                  value: _s.swapXY,
-                                  onChanged: (v) =>
-                                      _change(() => _s.swapXY = v),
-                                ),
-                                SettingsSliderRow(
-                                  icon:
-                                      CupertinoIcons.dot_radiowaves_left_right,
-                                  color: _teal,
-                                  title: 'Stick deadzone',
-                                  subtitle: 'Ignore small stick movements',
-                                  value: _s.deadzone,
-                                  min: 0.0,
-                                  max: 0.5,
-                                  divisions: 25,
-                                  format: (v) => '${(v * 100).round()}%',
-                                  onChanged: (v) =>
-                                      _change(() => _s.deadzone = v),
-                                ),
-                                SettingsSwitchRow(
-                                  icon: CupertinoIcons.pause_circle_fill,
-                                  color: kSettingsWarn,
-                                  title: 'Pause when disconnected',
-                                  subtitle: 'Open the menu if the controller or headphones drop out',
-                                  value: _s.pauseOnDisconnect,
-                                  onChanged: (v) =>
-                                      _change(() => _s.pauseOnDisconnect = v),
-                                ),
-                                SettingsSwitchRow(
-                                  icon: CupertinoIcons.pause_circle_fill,
-                                  color: kSettingsWarn,
-                                  title: 'Pause when leaving the game',
-                                  subtitle:
-                                      'Pauses when you leave the app or pull down the notifications. '
-                                      'Press A or B to continue',
-                                  value: _s.pauseOnLeave,
-                                  onChanged: (v) =>
-                                      _change(() => _s.pauseOnLeave = v),
-                                ),
-                                SettingsSwitchRow(
-                                  icon: CupertinoIcons.command,
-                                  color: _purple,
-                                  title: 'Combo hotkeys',
-                                  subtitle: 'Select + Start / R1 / L1 / Y / X / L3 / R3',
-                                  value: _s.comboHotkeys,
-                                  onChanged: (v) =>
-                                      _change(() => _s.comboHotkeys = v),
-                                ),
-                              ],
-                            ),
-
-                            // ── Saves ──
-                            SettingsGroup(
-                              title: 'Saves',
-                              children: [
-                                SettingsSwitchRow(
-                                  icon: CupertinoIcons.tray_arrow_down_fill,
-                                  color: _blue,
-                                  title: 'Auto-save on quit',
-                                  subtitle: 'Save a state when leaving a game',
-                                  value: _s.autoSaveOnQuit,
-                                  onChanged: (v) =>
-                                      _change(() => _s.autoSaveOnQuit = v),
-                                ),
-                                SettingsSegmentedRow<int>(
-                                  icon: CupertinoIcons.timer,
-                                  color: _teal,
-                                  title: 'Periodic auto-save',
-                                  subtitle: 'Silently refresh the auto-save while you play',
-                                  value: _s.autoSaveMinutes,
-                                  options: const {
-                                    0: 'Off',
-                                    2: '2 min',
-                                    5: '5 min',
-                                    10: '10 min',
-                                  },
-                                  onChanged: (v) =>
-                                      _change(() => _s.autoSaveMinutes = v),
-                                ),
-                                SettingsSegmentedRow<int>(
-                                  icon: CupertinoIcons.hourglass,
-                                  color: _purple,
-                                  title: 'Break reminder',
-                                  subtitle: 'A gentle note after this long in one play session',
-                                  value: _s.breakReminderMinutes,
-                                  options: const {
-                                    0: 'Off',
-                                    30: '30 min',
-                                    60: '1 h',
-                                    90: '1.5 h',
-                                  },
-                                  onChanged: (v) => _change(
-                                    () => _s.breakReminderMinutes = v,
-                                  ),
-                                ),
-                                SettingsSegmentedRow<int>(
-                                  icon: CupertinoIcons.time,
-                                  color: _teal,
-                                  title: 'jedTimeMachine',
-                                  subtitle:
-                                      'Records the last minutes of play so you can jump back to any '
-                                      'moment from the in-game menu. Off for games with huge states.',
-                                  value: _s.jedTimeMachineSeconds,
-                                  options: const {
-                                    0: 'Off',
-                                    15: '15 s',
-                                    30: '30 s',
-                                    60: '60 s',
-                                  },
-                                  onChanged: (v) => _change(
-                                    () => _s.jedTimeMachineSeconds = v,
-                                  ),
-                                ),
-                                SettingsSwitchRow(
-                                  icon: CupertinoIcons.photo_fill,
-                                  color: _pink,
-                                  title: 'Screenshots to Gallery',
-                                  subtitle: 'Also copy screenshots to Pictures/tonEMU',
-                                  value: _s.screenshotToGallery,
-                                  onChanged: (v) =>
-                                      _change(() => _s.screenshotToGallery = v),
-                                ),
-                                SettingsSegmentedRow<ResumeMode>(
-                                  icon: CupertinoIcons.play_circle_fill,
-                                  color: kSettingsOk,
-                                  title: 'When a game has an auto-save',
-                                  subtitle:
-                                      'Continue jumps straight back in and offers "Start over" for a few seconds. '
-                                      'Long-press a game for "Start Fresh".',
-                                  value: _s.resumeMode,
-                                  options: const {
-                                    ResumeMode.smart: 'Continue',
-                                    ResumeMode.ask: 'Ask me',
-                                    ResumeMode.fresh: 'New game',
-                                  },
-                                  onChanged: (v) =>
-                                      _change(() => _s.resumeMode = v),
-                                ),
-                              ],
-                            ),
-
-                            // ── Reset ──
-                            SettingsGroup(
-                              dividerIndent: 16,
-                              children: [
-                                SettingsRow(
-                                  title: 'Reset to defaults',
-                                  danger: true,
-                                  chevron: false,
-                                  onTap: _confirmReset,
-                                ),
-                              ],
-                            ),
-                          ]),
+                                ],
+                              ),
+                          ],
                         ),
                       ),
                     ),
@@ -471,11 +512,10 @@ class _GeneralSettingsScreenState extends State<GeneralSettingsScreen> {
     );
   }
 
-  /// Wide screens split the six groups into two balanced columns (display + touch on the
-  /// left, controller + saves + reset on the right); narrow screens keep the single column.
+  /// Wide screens split the groups into two balanced columns; narrow screens keep one column.
   List<Widget> _arrange(bool wide, List<Widget> groups) {
-    if (!wide || groups.length < 4) return groups;
-    const split = 3;
+    if (!wide || groups.length < 3) return groups;
+    final split = (groups.length + 1) ~/ 2;
     return [
       Row(
         crossAxisAlignment: CrossAxisAlignment.start,

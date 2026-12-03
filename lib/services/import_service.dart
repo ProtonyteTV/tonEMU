@@ -221,7 +221,9 @@ class ImportCopier {
   final List<({String srcDir, File out})> _cues = [];
   int _seq = 0;
 
-  Directory get _tmpDir => Directory('${dest.parent.path}/.import_tmp');
+  // Inside the library folder itself: always the same volume as the destination (a ROMs folder on
+  // another drive makes the final rename atomic and fast), and no write access to its parent needed.
+  Directory get _tmpDir => Directory('${dest.path}/.import_tmp');
 
   /// Call once before the first [put]: makes sure the library exists and clears leftovers.
   Future<void> begin() async {
@@ -247,7 +249,7 @@ class ImportCopier {
     ImportProgress? progress,
   }) async {
     final srcDir = src.parent.path;
-    final srcKey = src.path.toLowerCase();
+    final srcKey = ImportService.pathKey(src.path);
     String? chosen;
     for (var i = 1; i < 1000; i++) {
       final cand = i == 1 ? name : _numbered(name, i);
@@ -345,7 +347,7 @@ class ImportCopier {
         final renames =
             <String, String>{}; // old track name (lower-case) -> new name
         for (final t in ImportService.cueTracks(c.out)) {
-          final now = _finalNames['${c.srcDir}/$t'.toLowerCase()];
+          final now = _finalNames[ImportService.pathKey('${c.srcDir}/$t')];
           if (now != null && now != t) renames[t.toLowerCase()] = now;
         }
         if (renames.isNotEmpty) {
@@ -438,21 +440,28 @@ class ImportService {
     return const [];
   }
 
-  /// Lower-case paths of every file referenced by a .cue/.gdi/.ccd/.mds in [files].
+  /// Comparison key for a path: forward slashes + lower case. Windows paths use "\\" while the
+  /// keys below are built with "/", so a plain `path.toLowerCase()` never matched there and the
+  /// track .bin files of a .cue game showed up in the library as games of their own.
+  static String pathKey(String path) =>
+      path.replaceAll('\\', '/').toLowerCase();
+
+  /// [pathKey]s of every file referenced by a .cue/.gdi/.ccd/.mds in [files]. Look files up with
+  /// `referenced.contains(ImportService.pathKey(f.path))`.
   static Set<String> cueReferenced(Iterable<File> files) {
     final out = <String>{};
     for (final f in files) {
       final lower = f.path.toLowerCase();
-      final dir = f.parent.path;
+      final dir = f.parent.path.replaceAll('\\', '/');
       if (lower.endsWith('.cue')) {
         for (final t in cueTracks(f)) {
-          out.add('$dir/$t'.toLowerCase());
+          out.add(pathKey('$dir/$t'));
         }
       } else if (lower.endsWith('.gdi') ||
           lower.endsWith('.ccd') ||
           lower.endsWith('.mds')) {
         for (final t in discCompanions(f)) {
-          out.add('$dir/$t'.toLowerCase());
+          out.add(pathKey('$dir/$t'));
         }
       }
     }
@@ -525,7 +534,7 @@ class ImportService {
     for (final f in files) {
       final name = baseName(f.path);
       final ext = name.contains('.') ? name.split('.').last.toLowerCase() : '';
-      final isTrack = referenced.contains(f.path.toLowerCase());
+      final isTrack = referenced.contains(pathKey(f.path));
       if (!isTrack) {
         if (ConsoleSystem.fromExtension(ext) == null) {
           s.ignored.add(name);

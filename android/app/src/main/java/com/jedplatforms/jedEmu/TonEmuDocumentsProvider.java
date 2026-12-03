@@ -5,6 +5,8 @@ import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.net.Uri;
 import android.os.CancellationSignal;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
@@ -92,7 +94,17 @@ public class TonEmuDocumentsProvider extends DocumentsProvider {
             throws FileNotFoundException {
         File f = fileFor(documentId);
         if (f.isDirectory()) throw new FileNotFoundException("Is a folder: " + documentId);
-        return ParcelFileDescriptor.open(f, ParcelFileDescriptor.parseMode(mode));
+        final int m = ParcelFileDescriptor.parseMode(mode);
+        if (mode.indexOf('w') < 0) return ParcelFileDescriptor.open(f, m);
+        // A file copied in from a PC or another app: refresh the folder when the writer closes it, so
+        // the Files app shows the real size instead of 0 bytes / the old size.
+        final String parentId = idFor(f.getParentFile());
+        try {
+            return ParcelFileDescriptor.open(f, m, new Handler(Looper.getMainLooper()),
+                e -> notifyChildren(parentId));
+        } catch (IOException e) {
+            throw new FileNotFoundException("Could not open " + f.getName() + ": " + e.getMessage());
+        }
     }
 
     @Override

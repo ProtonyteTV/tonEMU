@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'core_settings.dart';
+import 'ios_core_settings.dart';
 
 class EmulatorBridge {
   static const MethodChannel _channel = MethodChannel(
@@ -42,6 +43,13 @@ class EmulatorBridge {
   /// "audioNoisy" (headphones unplugged)
   static Stream<String> get hotkeys => _hotkeys.stream;
 
+  static final StreamController<String> _nav =
+      StreamController<String>.broadcast();
+
+  /// Windows: a physical gamepad driving the app UI (library, settings, menus):
+  /// "up", "down", "left", "right", "a", "b". Android gets these as normal key events instead.
+  static Stream<String> get nav => _nav.stream;
+
   /// True while a physical gamepad is connected.
   static final ValueNotifier<bool> gamepadConnected = ValueNotifier<bool>(
     false,
@@ -69,6 +77,10 @@ class EmulatorBridge {
       final r = await _channel.invokeMapMethod<String, String>('getDeviceInfo');
       if (r != null && r.isNotEmpty) _deviceInfo = r;
     } catch (_) {}
+    // iOS: tier / JIT / Vulkan decide the settings limits (see ios_core_settings.dart).
+    if (_deviceInfo != null && IosCoreSettings.isIos) {
+      IosCoreSettings.applyDeviceInfo(_deviceInfo!);
+    }
     return _deviceInfo;
   }
 
@@ -81,6 +93,9 @@ class EmulatorBridge {
           case 'hotkey':
             final name = call.arguments;
             if (name is String) _hotkeys.add(name);
+          case 'nav':
+            final name = call.arguments;
+            if (name is String) _nav.add(name);
           case 'gamepad':
             gamepadConnected.value = call.arguments == true;
         }
@@ -146,8 +161,30 @@ class EmulatorBridge {
     }
   }
 
+  /// Windows / macOS: loads the core and the game natively and returns the id of the Flutter
+  /// texture the picture is drawn into. (Android creates the game through its platform view
+  /// instead.) Throws [PlatformException] with the reason when the core or ROM cannot start.
+  static Future<int?> startGame(Map<String, dynamic> args) =>
+      _channel.invokeMethod<int>('startGame', args);
+
   /// True once the native core has had time to finish loading.
   static Future<bool> isReady() => _callBool('isReady');
+
+  /// Windows / macOS: width / height of the last frame the native host actually drew.
+  static Future<double?> getFrameAspect() async {
+    try {
+      final r = await _channel
+          .invokeMethod<double>('getFrameAspect')
+          .timeout(const Duration(seconds: 2));
+      return (r != null && r.isFinite && r > 0) ? r : null;
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    } on TimeoutException {
+      return null;
+    }
+  }
 
   /// Width / height of the picture the core is producing right now, or null until the core has
   /// rendered a frame (or if this LibretroDroid build does not expose it).
@@ -229,6 +266,28 @@ class EmulatorBridge {
     timeout: const Duration(seconds: 30),
   );
 
+  /// Bytes one save state of the running core needs (0 = unknown: core not ready, or a platform
+  /// whose native side cannot tell). Used to refuse state-based features for cores with huge states
+  /// BEFORE a state is written. Never throws.
+  static Future<int> stateSize() async {
+    try {
+      return await _channel
+              .invokeMethod<int>('stateSize')
+              .timeout(const Duration(seconds: 10)) ??
+          0;
+    } on PlatformException {
+      return 0;
+    } on MissingPluginException {
+      return 0;
+    } on TimeoutException {
+      return 0;
+    }
+  }
+
+  /// iOS: keeps a folder out of iCloud / device backups. No-op (false) where the native side lacks it.
+  static Future<bool> excludeFromBackup(String path) =>
+      _callBool('excludeFromBackup', args: {'path': path});
+
   static Future<bool> loadState(String path) => _callBool(
     'loadState',
     args: {'path': path},
@@ -241,6 +300,15 @@ class EmulatorBridge {
   static void setPaused(bool paused) => _fire('setPaused', {'paused': paused});
 
   static void setMuted(bool muted) => _fire('setMuted', {'muted': muted});
+
+  /// Windows: borderless fullscreen on / off. Returns the new state (false where unsupported).
+  static Future<bool> toggleFullscreen() async {
+    try {
+      return await _channel.invokeMethod<bool>('toggleFullscreen') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
 
   static Future<bool> resetGame() => _callBool('resetGame');
 

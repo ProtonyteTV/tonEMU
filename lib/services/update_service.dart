@@ -14,10 +14,10 @@ import 'emulator_bridge.dart';
 
 /// false (build with --dart-define=IN_APP_UPDATES=false) for the Google Play build: Play does
 /// not allow an app to update itself, so there the sheet only opens the release page.
-const bool kInAppUpdates = bool.fromEnvironment(
-  'IN_APP_UPDATES',
-  defaultValue: true,
-);
+/// Always false off Android: the releases carry Android APKs, which Windows cannot install.
+final bool kInAppUpdates =
+    Platform.isAndroid &&
+    const bool.fromEnvironment('IN_APP_UPDATES', defaultValue: true);
 
 const String kReleasesPage = 'https://github.com/ProtonyteTV/tonEMU/releases';
 const String _apiUrl =
@@ -126,6 +126,8 @@ class UpdateService {
   /// Silent check for app start: respects the setting, the 12 h throttle and "skip this version".
   /// Returns the update to offer, or null.
   Future<UpdateInfo?> autoCheck() async {
+    if (!Platform.isAndroid)
+      return null; // the releases are Android APKs: nothing to offer elsewhere
     try {
       final p = await SharedPreferences.getInstance();
       if (!(p.getBool(_autoKey) ?? true)) {

@@ -55,6 +55,43 @@ class MenuSection extends StatelessWidget {
   }
 }
 
+/// Small label above a card inside a pane, for panes that hold more than one group
+/// (e.g. Controls: "Buttons", "On-screen", "Keyboard"). Optional [hint] sits under the card's label.
+class MenuSubhead extends StatelessWidget {
+  final String text;
+  final String? hint;
+  const MenuSubhead(this.text, {super.key, this.hint});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = XEmuColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 14, 4, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            text,
+            style: TextStyle(
+              color: c.primaryText,
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          if (hint != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                hint!,
+                style: TextStyle(color: c.secondaryText, fontSize: 12.5),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 /// iOS grouped card: rounded 14, hairline border, inset dividers. Identical to the Settings card.
 class MenuGroupCard extends StatelessWidget {
   final List<Widget> children;

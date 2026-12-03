@@ -63,7 +63,7 @@ class _JedTimeMachineSheet extends StatelessWidget {
 
     String? empty;
     if (intervalSec <= 0) {
-      empty = 'jedTimeMachine is off. Turn it on in Settings > Display & Controls > Saves.';
+      empty = 'jedTimeMachine is off. Turn it on in Settings > General > Display > Saves.';
     } else if (machine?.disabledReason != null) {
       empty = machine!.disabledReason;
     } else if (list.isEmpty) {

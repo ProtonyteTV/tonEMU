@@ -12,5 +12,9 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    // The emulator plugin lives in Runner, so GeneratedPluginRegistrant does not know about it.
+    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "TonEmuPlugin") {
+      TonEmuPlugin.register(with: registrar)
+    }
   }
 }

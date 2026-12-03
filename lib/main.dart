@@ -21,7 +21,9 @@ import 'screens/import_screen.dart';
 import 'screens/jed_manager_screen.dart';
 import 'services/box_art_service.dart';
 import 'services/emulator_bridge.dart';
+import 'services/keyboard_bindings.dart' show DesktopHotkeys;
 import 'services/import_service.dart';
+import 'services/ios_core_settings.dart';
 import 'services/jed_manager_service.dart';
 import 'services/state_paths.dart';
 import 'services/storage_service.dart';
@@ -40,6 +42,12 @@ import 'widgets/update_sheet.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  DesktopHotkeys.install(); // F11 / Alt+Enter fullscreen on every screen (desktop only)
+  unawaited(
+    EmulatorBridge.init().then((_) => installPadNavigation()),
+  ); // gamepad events (Windows)
+  // iOS: learn the phone's tier / JIT / Vulkan early; the core settings limits depend on it.
+  if (IosCoreSettings.isIos) unawaited(EmulatorBridge.getDeviceInfo());
   // FIRST: an empty SharedPreferences store means a brand-new install (see OnboardingService).
   await OnboardingService.instance.load();
   registerCoreLicenses();
@@ -228,6 +236,7 @@ class _LibraryScreenState extends State<LibraryScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    StorageService.instance.romsRevision.addListener(_onRomsFolderChanged);
     _scroll.addListener(() {
       final far = _scroll.hasClients && _scroll.offset > 700;
       if (far != _showTop.value) _showTop.value = far;
@@ -268,8 +277,14 @@ class _LibraryScreenState extends State<LibraryScreen>
     if (open != _kbOpen.value) _kbOpen.value = open;
   }
 
+  /// The ROMs folder was changed in Settings (or a move into it finished): show its games.
+  void _onRomsFolderChanged() {
+    if (mounted) _loadImportedRoms();
+  }
+
   @override
   void dispose() {
+    StorageService.instance.romsRevision.removeListener(_onRomsFolderChanged);
     WidgetsBinding.instance.removeObserver(this);
     _searchDebounce?.cancel();
     _searchCtl.dispose();
@@ -359,7 +374,9 @@ class _LibraryScreenState extends State<LibraryScreen>
     EmulatorBridge.getDeviceInfo().then((d) {
       if (mounted && d != null) setState(() => _device = d);
     });
-    _useVulkan = prefs.getBool('use_vulkan') ?? false;
+    _useVulkan =
+        Platform.isAndroid &&
+        (prefs.getBool('use_vulkan') ?? false); // Android only
     _app.load().then((_) {
       if (mounted) setState(() {});
     });
@@ -698,7 +715,7 @@ class _LibraryScreenState extends State<LibraryScreen>
       for (final f in all) {
         final name = _nameOf(f);
         // Every track a .cue sheet points to belongs to that game, whatever its name.
-        if (referenced.contains(f.path.toLowerCase())) {
+        if (referenced.contains(ImportService.pathKey(f.path))) {
           found.add((path: f.path, name: name));
           continue;
         }
@@ -777,7 +794,7 @@ class _LibraryScreenState extends State<LibraryScreen>
         final it = items[i];
         _import.startFile(it.name, sizes[i]);
         final sys = ConsoleSystem.forFile(it.name);
-        final isTrack = referenced.contains(it.path.toLowerCase());
+        final isTrack = referenced.contains(ImportService.pathKey(it.path));
         if (sys == null && !isTrack) {
           unsupported.add(it.name);
         } else {
@@ -1147,10 +1164,18 @@ class _LibraryScreenState extends State<LibraryScreen>
 
   Future<void> _toggleFavorite(_Game g) async {
     HapticFeedback.lightImpact();
+    var added = false;
     setState(() {
-      if (!_favorites.remove(g.name)) _favorites.add(g.name);
+      added = !_favorites.remove(g.name);
+      if (added) _favorites.add(g.name);
     });
     await _prefs?.setStringList('fav_games', _favorites.toList());
+    final shortTitle = ConsoleSystem.cleanTitle(g.name);
+    _snack(
+      added
+          ? 'Added $shortTitle to Favorites'
+          : 'Removed $shortTitle from Favorites',
+    );
   }
 
   static String _fmtPlayTime(int secs) {
@@ -1271,6 +1296,7 @@ class _LibraryScreenState extends State<LibraryScreen>
                 imageCache.clear();
                 imageCache.clearLiveImages();
                 setState(() => _artRevision++);
+                _snack('Re-downloading box art for $title');
               }
             },
             child: const Text('Re-download Box Art'),
@@ -1378,8 +1404,8 @@ class _LibraryScreenState extends State<LibraryScreen>
     return [
       for (final f in _romFiles)
         if (f.path != sheet.path &&
-            mine.contains(f.path.toLowerCase()) &&
-            !stillUsed.contains(f.path.toLowerCase()))
+            mine.contains(ImportService.pathKey(f.path)) &&
+            !stillUsed.contains(ImportService.pathKey(f.path)))
           f,
     ];
   }
@@ -1432,7 +1458,7 @@ class _LibraryScreenState extends State<LibraryScreen>
       if (sys == null) continue;
       final group = LibraryGroup.of(sys.type);
       if (group == null) continue;
-      if (referenced.contains(file.path.toLowerCase()) &&
+      if (referenced.contains(ImportService.pathKey(file.path)) &&
           !const {"cue", "gdi", "ccd", "mds"}.contains(ext.toLowerCase())) {
         continue; // a track file of a .cue game, not a game of its own
       }

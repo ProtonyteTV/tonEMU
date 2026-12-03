@@ -130,7 +130,7 @@ class OnboardingService {
 
   /// Manual entry points (About screen).
   Future<void> showCurrent(BuildContext context) =>
-      showWhatsNew(context, kChangelog.take(3).toList());
+      showWhatsNew(context, visibleChangelog().take(3).toList());
 
   Future<void> replaySetup(BuildContext context) => _runSetup(context);
 

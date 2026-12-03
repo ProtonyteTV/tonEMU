@@ -276,11 +276,15 @@ class _ImportScreenState extends State<ImportScreen> {
       text =
           'Receiving ${s.active.length} file(s)  -  ${fmtBytes(s.bytesReceived)} so far'
           '${speed > 0 ? '  -  ${fmtBytes(speed.round())}/s' : ''}';
+    } else if (s.lastError != null) {
+      text = 'Last transfer problem: ${s.lastError}';
     } else if (s.filesReceived > 0) {
       text =
           'Received ${s.filesReceived} file(s), ${fmtBytes(s.bytesReceived)}';
     } else {
-      text = 'Waiting for files... nothing received yet';
+      text =
+          'Waiting for files... nothing received yet'
+          '${WifiTransferServer.platformHint != null ? '\n${WifiTransferServer.platformHint}' : ''}';
     }
     final busy = receiving || s.processing;
     return Row(

@@ -41,6 +41,7 @@ final class LegacyFolderImporter {
     private static final AtomicBoolean cancelFlag = new AtomicBoolean(false);
 
     // Live progress, polled from Dart (no callbacks into the Flutter channel needed).
+    private static final AtomicBoolean busy = new AtomicBoolean(false); // one import at a time
     private static volatile boolean running = false;
     private static volatile int filesTotal = 0, filesDone = 0;
     private static volatile long bytesTotal = 0, bytesDone = 0;
@@ -131,6 +132,16 @@ final class LegacyFolderImporter {
 
     /** Copies the picked folder into [root]. Blocks: call from a background thread. */
     static Map<String, Object> run(Context ctx, Uri tree, File root, boolean overwrite) {
+        // A second tap (or a second call) must not reset the progress of an import that is running,
+        // nor flip "running" off when the first one finishes.
+        if (!busy.compareAndSet(false, true)) {
+            Map<String, Object> r = new HashMap<>();
+            r.put("copied", 0); r.put("replaced", 0); r.put("alreadyThere", 0); r.put("kept", 0);
+            r.put("failed", 0); r.put("noSpace", 0); r.put("bytes", 0L); r.put("statsFound", false);
+            r.put("cancelled", false); r.put("failedNames", new ArrayList<String>());
+            r.put("source", ""); r.put("busy", true);
+            return r;
+        }
         ContentResolver cr = ctx.getContentResolver();
         cancelFlag.set(false);
         running = true;
@@ -200,6 +211,14 @@ final class LegacyFolderImporter {
 
                 boolean isStats = j.rel.equals(STATS_FILE);
                 boolean exists = out.exists();
+                // The stats file holds play time made in THIS app: like every other file it is only
+                // replaced when the user chose "overwrite" (a copy is kept as .bak below).
+                if (exists && isStats && !overwrite) {
+                    kept++;
+                    filesDone++;
+                    if (j.size > 0) bytesDone += j.size;
+                    continue;
+                }
                 if (exists && !isStats) {
                     if (j.size >= 0 && out.length() == j.size) {
                         alreadyThere++;
@@ -249,12 +268,12 @@ final class LegacyFolderImporter {
 
                 try {
                     // The old copy of a save / state is never thrown away silently.
-                    if (exists && !isStats && (j.rel.startsWith("saves/") || j.rel.startsWith("states/"))
+                    if (exists && (isStats || j.rel.startsWith("saves/") || j.rel.startsWith("states/"))
                         && out.length() > 0) {
                         try { FileUtil.copy(out, new File(out.getPath() + ".bak")); } catch (IOException ignored) { }
                     }
                     FileUtil.replace(part, out);
-                    if (exists && !isStats) replaced++; else copied++;
+                    if (exists) replaced++; else copied++;
                     if (isStats) statsFound = true;
                 } catch (IOException e) {
                     part.delete();
@@ -270,6 +289,7 @@ final class LegacyFolderImporter {
         } finally {
             running = false;
             current = "";
+            busy.set(false);
         }
 
         Map<String, Object> r = new HashMap<>();

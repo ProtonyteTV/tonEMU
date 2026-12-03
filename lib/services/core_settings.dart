@@ -1,7 +1,11 @@
 // lib/services/core_settings.dart
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, TargetPlatform;
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'ios_core_settings.dart';
 
 /// One libretro core option, parsed from the core's own variable list.
 class CoreOption {
@@ -78,17 +82,65 @@ class CoreSettings {
   static const rendererKey = 'xemu_renderer';
   static const rendererSoftware = 'Software';
   static const rendererGles = 'OpenGL ES (experimental)';
+  static const rendererHardware =
+      'OpenGL (hardware)'; // PPSSPP on Windows / macOS
 
-  /// The renderer choice for cores that have one (PS1 only: PPSSPP always runs on OpenGL ES,
+  /// iOS (see ios_core_settings.dart): PS1 Software | Vulkan, PSP OpenGL ES | Vulkan.
+  static const rendererVulkan = IosCoreSettings.rendererVulkan;
+  static const rendererIosGles = IosCoreSettings.rendererGles;
+
+  static bool get _desktop =>
+      defaultTargetPlatform == TargetPlatform.windows ||
+      defaultTargetPlatform == TargetPlatform.macOS;
+
+  static bool get _ios => defaultTargetPlatform == TargetPlatform.iOS;
+
+  /// Graphics API keys of the 3DS core. Hidden on Android (forced there), but real choices on iOS now:
+  /// Vulkan through MoltenVK, or Software as the fallback.
+  static const _graphicsApiKeys = {'azahar_graphics_api', 'citra_graphics_api'};
+
+  /// Values a core starts with when the user never touched the option. They are NOT stored: they sit
+  /// under the saved overrides, so changing a default here changes it for everyone who kept the default.
+  /// 3DS on iOS starts as a New 3DS.
+  static Map<String, String> platformDefaults(String core) {
+    if (_ios) return IosCoreSettings.defaults(core); // iOS: see ios_core_settings.dart
+    return const {};
+  }
+
+  /// The renderer choice for cores that have one (PS1 only on Android: PPSSPP always runs on OpenGL ES,
   /// and LibretroDroid has no Vulkan), or null.
   static CoreOption? rendererOption(String coreLibName) {
     final c = coreLibName.toLowerCase();
+    // iOS: PS1 (Software | Vulkan) and PSP (OpenGL ES | Vulkan) when MoltenVK gave this iPhone a Vulkan
+    // device. Without one the native side forces Software / OpenGL ES, so there is no choice.
+    if (_ios) {
+      if (!IosCoreSettings.vulkanRendererChoice(coreLibName)) return null;
+      final first = c.contains('ppsspp') ? rendererIosGles : rendererSoftware;
+      return CoreOption(
+        key: rendererKey,
+        current: first,
+        label: 'Renderer (restart game to apply)',
+        values: [first, rendererVulkan],
+      );
+    }
+    // Windows / macOS: PPSSPP runs on the GPU (OpenGL) by default, or fully in software.
+    // On Android PPSSPP always runs on OpenGL ES, so it has no choice there.
+    if (_desktop && c.contains('ppsspp')) {
+      return const CoreOption(
+        key: rendererKey,
+        current: rendererHardware,
+        label: 'Renderer (restart game to apply)',
+        values: [rendererHardware, rendererSoftware],
+      );
+    }
     if (!c.contains('swanstation') && !c.contains('duckstation')) return null;
-    return const CoreOption(
+    // Android: OpenGL ES through LibretroDroid (experimental). Windows / macOS: a normal desktop
+    // OpenGL context. The native side accepts either spelling (it only looks for "opengl").
+    return CoreOption(
       key: rendererKey,
       current: rendererSoftware,
       label: 'Renderer (restart game to apply)',
-      values: [rendererSoftware, rendererGles],
+      values: [rendererSoftware, _desktop ? rendererHardware : rendererGles],
     );
   }
 
@@ -120,6 +172,8 @@ class CoreSettings {
     'melonds_screen_layout1',
     'citra_layout_option',
     'citra_swap_screen',
+    'azahar_layout_option',
+    'azahar_swap_screen',
     // Forced OFF natively: they crash PPSSPP on LibretroDroid's GL surface (see CoreOptions.java).
     'ppsspp_skip_buffer_effects',
     'ppsspp_auto_frameskip',
@@ -127,7 +181,13 @@ class CoreSettings {
 
   /// Region keys are always forced to US; the rest are in [_ineffectiveKeys].
   static bool isIneffectiveKey(String key) =>
-      isRegionKey(key) || _ineffectiveKeys.contains(key.toLowerCase());
+      isRegionKey(key) ||
+      (_ineffectiveKeys.contains(key.toLowerCase()) &&
+          !(_ios && _graphicsApiKeys.contains(key.toLowerCase()))) ||
+      // Desktop: driven by the Renderer choice above, so the raw core option is hidden.
+      (_desktop && key.toLowerCase() == 'ppsspp_software_rendering') ||
+      // iOS: options the native side overwrites or the iOS renderers ignore.
+      (_ios && IosCoreSettings.isIneffective(key.toLowerCase()));
 
   /// The US-flavoured value of an option, or null if it has none.
   static String? usValue(CoreOption o) {
@@ -152,7 +212,8 @@ class CoreSettings {
     return null;
   }
 
-  static Future<Map<String, String>> loadOverrides(String core) async {
+  /// What the user saved, nothing else. Writes always start from this, so defaults never get stored.
+  static Future<Map<String, String>> _loadStored(String core) async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_ovKey(core));
     if (raw == null) return {};
@@ -161,6 +222,12 @@ class CoreSettings {
     } catch (_) {
       return {};
     }
+  }
+
+  /// The options the app uses for [core]: platform defaults, overridden by whatever the user saved.
+  static Future<Map<String, String>> loadOverrides(String core) async {
+    if (_ios) await IosCoreSettings.whenReady(); // the iOS defaults depend on tier / JIT
+    return {...platformDefaults(core), ...await _loadStored(core)};
   }
 
   static Future<void> _saveOverrides(String core, Map<String, String> m) async {
@@ -177,19 +244,19 @@ class CoreSettings {
     String core,
     Map<String, String> values,
   ) async {
-    final m = await loadOverrides(core);
+    final m = await _loadStored(core);
     m.addAll(values);
     await _saveOverrides(core, m);
   }
 
   static Future<void> setOverride(String core, String key, String value) async {
-    final m = await loadOverrides(core);
+    final m = await _loadStored(core);
     m[key] = value;
     await _saveOverrides(core, m);
   }
 
   static Future<void> clearOverride(String core, String key) async {
-    final m = await loadOverrides(core);
+    final m = await _loadStored(core);
     m.remove(key);
     await _saveOverrides(core, m);
   }
@@ -256,6 +323,7 @@ class CoreSettings {
   static bool isBlockedValue(String key, String value) {
     final k = key.toLowerCase();
     final v = value.trim().toLowerCase();
+    if (_ios && IosCoreSettings.isBlocked(k, v)) return true; // iOS: per-tier / Vulkan limits
     switch (k) {
       case 'ppsspp_skip_buffer_effects':
       case 'ppsspp_auto_frameskip':
@@ -273,6 +341,9 @@ class CoreSettings {
       case 'citra_resolution_factor':
       case 'azahar_resolution_factor':
         return _width(v) > 6;
+      case 'azahar_graphics_api':
+      case 'citra_graphics_api':
+        return _ios && v == 'opengl';
     }
     return false;
   }

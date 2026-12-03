@@ -10,6 +10,9 @@ android/local.properties
 google-services.json
 GoogleService-Info.plist
 
+# ───────────── Private tools (proprietary, not part of the open-source release) ─────────────
+/tools/
+
 # ───────────── Personal / scratch files ─────────────
 log.txt
 project_structure.txt
@@ -100,7 +103,9 @@ firmware.bin
 gba_bios.bin
 saturn_bios.bin
 
-# ───────────── Proprietary Tools ─────────────
-tools/
-tools/check16k.py
-tools/jedStruct.py
+# ───────────── Private tools (proprietary, not part of the open-source release) ─────────────
+/tools/
+*.py
+__pycache__/
+*.pyc
+*.patch

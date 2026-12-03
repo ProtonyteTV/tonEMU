@@ -21,7 +21,7 @@ Report them privately, using either of these:
 Please include:
 
 - A description of the problem and what an attacker could do with it.
-- The tonEMU version, Android version and phone model.
+- The tonEMU version, the platform (Android, Windows or iOS), the OS version and the device or PC model.
 - Steps to reproduce it, or a proof of concept.
 - Any suggested fix, if you have one.
 
@@ -36,16 +36,18 @@ Never attach ROMs, BIOS files or other copyrighted material to a report.
 
 ## Areas of particular interest
 
-- **Wi-Fi transfer:** the temporary local web server, its access code and file handling.
-- **File and archive handling:** ZIP import for BIOS and PPSSPP files, folder import, and path handling (for example path traversal).
-- **The tonEMU files provider** that exposes the app folder to the Files app.
-- **Save, state and backup handling:** anything that could destroy or leak user data.
-- **The native layer:** crashes or memory-safety problems in the libretro bridge.
+- **Wi-Fi transfer** (Android, Windows and iOS): the temporary local web server, its access code and file handling.
+- **File and archive handling:** ZIP import for BIOS and PPSSPP files, folder import, and path handling (for example path traversal). This applies on every platform.
+- **Windows:** the native libretro host and DLL core loading, saving and writing files under `Documents\tonEMU` (including user profiles with non-English characters), and opening links from the app.
+- **iOS:** the native libretro host and Vulkan (MoltenVK) and OpenGL ES bridges, and any handling of executable memory, which will matter once JIT support arrives.
+- **Android: the tonEMU files provider** that exposes the app folder to the Files app.
+- **Save, state and backup handling** on every platform: anything that could destroy or leak user data.
+- **The native layer on every platform:** crashes or memory-safety problems in the libretro bridge.
 
 ## Out of scope
 
 - Bugs inside an emulator core itself (FCEUmm, mGBA, PPSSPP and so on). Please report those to the core's own project (see [CORES.md](CORES.md)). If you are not sure, report it to us and we will pass it on.
-- Problems that need a rooted or already-compromised phone.
+- Problems that need a rooted, jailbroken or already-compromised device or PC.
 - Wi-Fi transfer being plain HTTP. This is documented, and the feature is meant only for networks you trust.
 - Reports with no demonstrated security impact, and automated scanner output without analysis.
 

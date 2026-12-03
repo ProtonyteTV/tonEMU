@@ -1,10 +1,13 @@
 // lib/services/core_presets.dart
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, TargetPlatform;
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core_settings.dart';
+import 'ios_core_settings.dart';
 
 enum OptionCategory { video, performance, audio, input, system, other }
 
@@ -35,7 +38,8 @@ class CorePreset {
   const CorePreset(this.id, this.label, this.hint);
 }
 
-/// One-tap Performance / Balanced / Quality bundles per core, plus the option categoriser.
+/// One-tap Performance / Balanced / Quality bundles per core and per platform (Android and
+/// Windows have separate tables), plus the option categoriser.
 /// Every level of a core lists the same keys, so switching level fully replaces the previous one.
 /// Values that a core doesn't offer are skipped by the settings screen.
 /// The preset the user last tapped for a core, plus the keys/values that were really saved
@@ -53,104 +57,27 @@ class CorePresets {
     CorePreset('quality', 'Quality', 'Sharpest'),
   ];
 
-  static const Map<String, Map<String, Map<String, String>>> _data = {
-    'ppsspp': {
-      'perf': {
-        'ppsspp_internal_resolution': '480x272',
-        'ppsspp_auto_frameskip': 'disabled',
-        'ppsspp_skip_buffer_effects': 'disabled',
-        'ppsspp_lazy_texture_caching': 'enabled',
-        'ppsspp_texture_scaling_level': 'disabled',
-        'ppsspp_texture_anisotropic_filtering': 'off',
-        'ppsspp_texture_filtering': 'Auto',
-      },
-      'balanced': {
-        'ppsspp_internal_resolution': '960x544',
-        'ppsspp_auto_frameskip': 'disabled',
-        'ppsspp_skip_buffer_effects': 'disabled',
-        'ppsspp_lazy_texture_caching': 'enabled',
-        'ppsspp_texture_scaling_level': 'disabled',
-        'ppsspp_texture_anisotropic_filtering': '4x',
-        'ppsspp_texture_filtering': 'Auto',
-      },
-      'quality': {
-        'ppsspp_internal_resolution': '1440x816',
-        'ppsspp_auto_frameskip': 'disabled',
-        'ppsspp_skip_buffer_effects': 'disabled',
-        'ppsspp_lazy_texture_caching': 'disabled',
-        'ppsspp_texture_scaling_level': '2x',
-        'ppsspp_texture_anisotropic_filtering': '8x',
-        'ppsspp_texture_filtering': 'Auto max quality',
-      },
-    },
-    'swanstation': {
-      'perf': {
-        'swanstation_GPU_ResolutionScale': '1',
-        'swanstation_GPU_TrueColor': 'false',
-        'swanstation_GPU_PGXPEnable': 'false',
-        'swanstation_GPU_TextureFilter': 'Nearest',
-      },
-      'balanced': {
-        'swanstation_GPU_ResolutionScale': '2',
-        'swanstation_GPU_TrueColor': 'false',
-        'swanstation_GPU_PGXPEnable': 'true',
-        'swanstation_GPU_TextureFilter': 'Nearest',
-      },
-      'quality': {
-        'swanstation_GPU_ResolutionScale': '4',
-        'swanstation_GPU_TrueColor': 'true',
-        'swanstation_GPU_PGXPEnable': 'true',
-        'swanstation_GPU_TextureFilter': 'JINC2',
-      },
-    },
-    'azahar': {
-      'perf': {
-        'citra_resolution_factor': '1x (Native)',
-        'citra_texture_filter': 'none',
-        'citra_async_shader_compilation': 'enabled',
-      },
-      'balanced': {
-        'citra_resolution_factor': '2x',
-        'citra_texture_filter': 'none',
-        'citra_async_shader_compilation': 'enabled',
-      },
-      'quality': {
-        'citra_resolution_factor': '3x',
-        'citra_texture_filter': 'xBRZ',
-        'citra_async_shader_compilation': 'enabled',
-      },
-    },
-    'mupen64plus': {
-      'perf': {
-        'mupen64plus-43screensize': '640x480',
-        'mupen64plus-FrameDuping': 'True',
-        'mupen64plus-BilinearMode': 'standard',
-      },
-      'balanced': {
-        'mupen64plus-43screensize': '960x720',
-        'mupen64plus-FrameDuping': 'False',
-        'mupen64plus-BilinearMode': 'standard',
-      },
-      'quality': {
-        'mupen64plus-43screensize': '1440x1080',
-        'mupen64plus-FrameDuping': 'False',
-        'mupen64plus-BilinearMode': '3point',
-      },
-    },
-    'yabause': {
-      'perf': {
-        'yabause_frameskip': 'enabled',
-        'yabause_force_hle_bios': 'disabled',
-      },
-      'balanced': {
-        'yabause_frameskip': 'disabled',
-        'yabause_force_hle_bios': 'disabled',
-      },
-      'quality': {
-        'yabause_frameskip': 'disabled',
-        'yabause_force_hle_bios': 'disabled',
-      },
-    },
+  // ───────────────────────── Platform tables ─────────────────────────
+  //
+  // Android and Windows do NOT share one table, because the hardware limits are different:
+  //
+  //  * Android: a phone SoC (arm64, big.LITTLE, thermal throttling, GPU memory shared with RAM)
+  //    that renders with OpenGL ES through LibretroDroid. A phone screen is ~1080p, so internal
+  //    resolutions past ~3-4x show little and cost heat + battery. PS1 defaults to the Software
+  //    renderer because the GLES renderer black-screens on some builds.
+  //
+  //  * Windows: an x86-64 PC with a real desktop OpenGL context (hw_render_win.h). The limit is NOT
+  //    the GPU but the per-frame glReadPixels readback + copy into the Flutter texture, so
+  //    resolutions are sized to roughly a 1080p-1440p output (readback stays under ~1 GB/s) rather
+  //    than "as high as the GPU can go". CPUs are much stronger, so accuracy options that are too
+  //    heavy for phones (accurate bsnes DSP / CPU math, 16-bit melonDS audio, ...) are on in
+  //    Balanced / Quality, and even Performance never drops to native resolution.
+  //
+  // Only option keys that exist in core_catalog.dart (or that were already here) are used. Keys
+  // a core build does not offer are skipped by the settings screen.
+
+  /// Cores that are cheap enough that the phone and the PC use the same bundles.
+  static const Map<String, Map<String, Map<String, String>>> _shared = {
     'mgba': {
       'perf': {
         'mgba_interframe_blending': 'OFF',
@@ -182,6 +109,121 @@ class CorePresets {
         'gambatte_mix_frames': 'mix',
       },
     },
+    // Saturn is pure software (CPU), so the GPU does not matter; frameskip stays the only lever.
+    'yabause': {
+      'perf': {
+        'yabause_frameskip': 'enabled',
+        'yabause_force_hle_bios': 'disabled',
+      },
+      'balanced': {
+        'yabause_frameskip': 'disabled',
+        'yabause_force_hle_bios': 'disabled',
+      },
+      'quality': {
+        'yabause_frameskip': 'disabled',
+        'yabause_force_hle_bios': 'disabled',
+      },
+    },
+  };
+
+  /// Android phones / tablets (arm64, OpenGL ES via LibretroDroid).
+  static const Map<String, Map<String, Map<String, String>>> _android = {
+    ..._shared,
+    'ppsspp': {
+      // GLES only; buffer effects / auto frameskip are forced off natively (they crash the GL
+      // surface). Texture scaling is shader work that mobile GPUs pay for, so it only turns on
+      // in Quality.
+      'perf': {
+        'ppsspp_internal_resolution': '480x272',
+        'ppsspp_auto_frameskip': 'disabled',
+        'ppsspp_skip_buffer_effects': 'disabled',
+        'ppsspp_lazy_texture_caching': 'enabled',
+        'ppsspp_texture_scaling_level': 'disabled',
+        'ppsspp_texture_anisotropic_filtering': 'off',
+        'ppsspp_texture_filtering': 'Auto',
+      },
+      'balanced': {
+        'ppsspp_internal_resolution': '960x544',
+        'ppsspp_auto_frameskip': 'disabled',
+        'ppsspp_skip_buffer_effects': 'disabled',
+        'ppsspp_lazy_texture_caching': 'enabled',
+        'ppsspp_texture_scaling_level': 'disabled',
+        'ppsspp_texture_anisotropic_filtering': '4x',
+        'ppsspp_texture_filtering': 'Auto',
+      },
+      'quality': {
+        'ppsspp_internal_resolution': '1440x816',
+        'ppsspp_auto_frameskip': 'disabled',
+        'ppsspp_skip_buffer_effects': 'disabled',
+        'ppsspp_lazy_texture_caching': 'disabled',
+        'ppsspp_texture_scaling_level': '2x',
+        'ppsspp_texture_anisotropic_filtering': '8x',
+        'ppsspp_texture_filtering': 'Auto max quality',
+      },
+    },
+    // The Software renderer is the Android default. Resolution scale, PGXP and texture filters
+    // only take effect with the OpenGL renderer (see noteFor); the threaded GPU option is the
+    // one that speeds up the Software renderer, so every level keeps it on.
+    'swanstation': {
+      'perf': {
+        'swanstation_GPU_ResolutionScale': '1',
+        'swanstation_GPU_TrueColor': 'false',
+        'swanstation_GPU_PGXPEnable': 'false',
+        'swanstation_GPU_TextureFilter': 'Nearest',
+        'swanstation_GPU_UseThread': 'true',
+      },
+      'balanced': {
+        'swanstation_GPU_ResolutionScale': '2',
+        'swanstation_GPU_TrueColor': 'false',
+        'swanstation_GPU_PGXPEnable': 'true',
+        'swanstation_GPU_TextureFilter': 'Nearest',
+        'swanstation_GPU_UseThread': 'true',
+      },
+      'quality': {
+        'swanstation_GPU_ResolutionScale': '4',
+        'swanstation_GPU_TrueColor': 'true',
+        'swanstation_GPU_PGXPEnable': 'true',
+        'swanstation_GPU_TextureFilter': 'JINC2',
+        'swanstation_GPU_UseThread': 'true',
+      },
+    },
+    'azahar': {
+      'perf': {
+        'citra_resolution_factor': '1x (Native)',
+        'citra_texture_filter': 'none',
+        'citra_async_shader_compilation': 'enabled',
+      },
+      'balanced': {
+        'citra_resolution_factor': '2x',
+        'citra_texture_filter': 'none',
+        'citra_async_shader_compilation': 'enabled',
+      },
+      'quality': {
+        'citra_resolution_factor': '3x',
+        'citra_texture_filter': 'xBRZ',
+        'citra_async_shader_compilation': 'enabled',
+      },
+    },
+    'mupen64plus': {
+      'perf': {
+        'mupen64plus-cpucore': 'dynamic_recompiler',
+        'mupen64plus-43screensize': '640x480',
+        'mupen64plus-FrameDuping': 'True',
+        'mupen64plus-BilinearMode': 'standard',
+      },
+      'balanced': {
+        'mupen64plus-cpucore': 'dynamic_recompiler',
+        'mupen64plus-43screensize': '960x720',
+        'mupen64plus-FrameDuping': 'False',
+        'mupen64plus-BilinearMode': 'standard',
+      },
+      'quality': {
+        'mupen64plus-cpucore': 'dynamic_recompiler',
+        'mupen64plus-43screensize': '1440x1080',
+        'mupen64plus-FrameDuping': 'False',
+        'mupen64plus-BilinearMode': '3point',
+      },
+    },
     'fceumm': {
       'perf': {
         'fceumm_nospritelimit': 'disabled',
@@ -199,6 +241,7 @@ class CorePresets {
         'fceumm_ntsc_filter': 'disabled',
       },
     },
+    // bsnes is by far the heaviest 16-bit core: phones keep the fast PPU / DSP / CPU paths.
     'bsnes': {
       'perf': {
         'bsnes_ppu_fast': 'ON',
@@ -226,17 +269,221 @@ class CorePresets {
       'perf': {
         'melonds_threaded_renderer': 'enabled',
         'melonds_audio_interpolation': 'None',
+        'melonds_audio_bitrate': '10-bit',
       },
       'balanced': {
         'melonds_threaded_renderer': 'enabled',
         'melonds_audio_interpolation': 'Linear',
+        'melonds_audio_bitrate': '10-bit',
       },
       'quality': {
         'melonds_threaded_renderer': 'enabled',
         'melonds_audio_interpolation': 'Cubic',
+        'melonds_audio_bitrate': '16-bit',
       },
     },
   };
+
+  /// Windows PCs (x86-64, desktop OpenGL context, frame read back to the Flutter texture).
+  static const Map<String, Map<String, Map<String, String>>> _windows = {
+    ..._shared,
+    // Renderer is set explicitly so a preset always fully replaces an earlier Software choice.
+    // 2x is the floor: native 480x272 looks bad in a desktop window and costs a PC nothing.
+    // 4x ~ 1080p; 5x (2400x1360) is the top level because past that the readback, not the GPU,
+    // becomes the bottleneck. Lazy texture caching is a speed hack, so only Performance uses it.
+    'ppsspp': {
+      'perf': {
+        CoreSettings.rendererKey: CoreSettings.rendererHardware,
+        'ppsspp_internal_resolution': '960x544',
+        'ppsspp_auto_frameskip': 'disabled',
+        'ppsspp_skip_buffer_effects': 'disabled',
+        'ppsspp_lazy_texture_caching': 'enabled',
+        'ppsspp_texture_scaling_level': 'disabled',
+        'ppsspp_texture_anisotropic_filtering': 'off',
+        'ppsspp_texture_filtering': 'Auto',
+      },
+      'balanced': {
+        CoreSettings.rendererKey: CoreSettings.rendererHardware,
+        'ppsspp_internal_resolution': '1920x1088',
+        'ppsspp_auto_frameskip': 'disabled',
+        'ppsspp_skip_buffer_effects': 'disabled',
+        'ppsspp_lazy_texture_caching': 'disabled',
+        'ppsspp_texture_scaling_level': 'disabled',
+        'ppsspp_texture_anisotropic_filtering': '4x',
+        'ppsspp_texture_filtering': 'Auto',
+      },
+      'quality': {
+        CoreSettings.rendererKey: CoreSettings.rendererHardware,
+        'ppsspp_internal_resolution': '2400x1360',
+        'ppsspp_auto_frameskip': 'disabled',
+        'ppsspp_skip_buffer_effects': 'disabled',
+        'ppsspp_lazy_texture_caching': 'disabled',
+        'ppsspp_texture_scaling_level': '2x',
+        'ppsspp_texture_anisotropic_filtering': '16x',
+        'ppsspp_texture_filtering': 'Auto max quality',
+      },
+    },
+    // Unlike Android, the OpenGL renderer is a normal desktop GL context here, so Balanced and
+    // Quality switch to it (resolution scale / PGXP / filters do nothing in Software). Performance
+    // stays on the threaded Software renderer so it works without any GPU driver at all.
+    'swanstation': {
+      'perf': {
+        CoreSettings.rendererKey: CoreSettings.rendererSoftware,
+        'swanstation_GPU_ResolutionScale': '1',
+        'swanstation_GPU_TrueColor': 'false',
+        'swanstation_GPU_PGXPEnable': 'false',
+        'swanstation_GPU_TextureFilter': 'Nearest',
+        'swanstation_GPU_UseThread': 'true',
+      },
+      'balanced': {
+        CoreSettings.rendererKey: CoreSettings.rendererHardware,
+        'swanstation_GPU_ResolutionScale': '4',
+        'swanstation_GPU_TrueColor': 'true',
+        'swanstation_GPU_PGXPEnable': 'true',
+        'swanstation_GPU_TextureFilter': 'Nearest',
+        'swanstation_GPU_UseThread': 'true',
+      },
+      'quality': {
+        CoreSettings.rendererKey: CoreSettings.rendererHardware,
+        'swanstation_GPU_ResolutionScale': '6',
+        'swanstation_GPU_TrueColor': 'true',
+        'swanstation_GPU_PGXPEnable': 'true',
+        'swanstation_GPU_TextureFilter': 'JINC2',
+        'swanstation_GPU_UseThread': 'true',
+      },
+    },
+    // Both screens are stacked in one frame, so 4x is already 1600x1920 pixels to read back.
+    'azahar': {
+      'perf': {
+        'citra_resolution_factor': '2x',
+        'citra_texture_filter': 'none',
+        'citra_async_shader_compilation': 'enabled',
+      },
+      'balanced': {
+        'citra_resolution_factor': '3x',
+        'citra_texture_filter': 'none',
+        'citra_async_shader_compilation': 'enabled',
+      },
+      'quality': {
+        'citra_resolution_factor': '4x',
+        'citra_texture_filter': 'xBRZ',
+        'citra_async_shader_compilation': 'enabled',
+      },
+    },
+    // 1920x1440 is the highest value the app allows for N64 (and ~11 MB per frame to read back).
+    'mupen64plus': {
+      'perf': {
+        'mupen64plus-cpucore': 'dynamic_recompiler',
+        'mupen64plus-43screensize': '960x720',
+        'mupen64plus-FrameDuping': 'True',
+        'mupen64plus-BilinearMode': 'standard',
+      },
+      'balanced': {
+        'mupen64plus-cpucore': 'dynamic_recompiler',
+        'mupen64plus-43screensize': '1440x1080',
+        'mupen64plus-FrameDuping': 'False',
+        'mupen64plus-BilinearMode': 'standard',
+      },
+      'quality': {
+        'mupen64plus-cpucore': 'dynamic_recompiler',
+        'mupen64plus-43screensize': '1920x1440',
+        'mupen64plus-FrameDuping': 'False',
+        'mupen64plus-BilinearMode': '3point',
+      },
+    },
+    // A PC never needs the "Low" sound quality; Quality also lifts the sprite limit.
+    'fceumm': {
+      'perf': {
+        'fceumm_nospritelimit': 'disabled',
+        'fceumm_sndquality': 'High',
+        'fceumm_ntsc_filter': 'disabled',
+      },
+      'balanced': {
+        'fceumm_nospritelimit': 'disabled',
+        'fceumm_sndquality': 'Very High',
+        'fceumm_ntsc_filter': 'disabled',
+      },
+      'quality': {
+        'fceumm_nospritelimit': 'enabled',
+        'fceumm_sndquality': 'Very High',
+        'fceumm_ntsc_filter': 'disabled',
+      },
+    },
+    // Desktop CPUs can afford the accurate DSP and CPU math, so only Performance uses the fast
+    // paths. Mode 7 scale renders a larger frame (not just a sharper layer), 6x = 1536x1344.
+    'bsnes': {
+      'perf': {
+        'bsnes_ppu_fast': 'ON',
+        'bsnes_dsp_fast': 'ON',
+        'bsnes_dsp_cubic': 'OFF',
+        'bsnes_cpu_fastmath': 'ON',
+        'bsnes_ppu_no_sprite_limit': 'OFF',
+        'bsnes_mode7_scale': '2x',
+      },
+      'balanced': {
+        'bsnes_ppu_fast': 'ON',
+        'bsnes_dsp_fast': 'OFF',
+        'bsnes_dsp_cubic': 'ON',
+        'bsnes_cpu_fastmath': 'OFF',
+        'bsnes_ppu_no_sprite_limit': 'OFF',
+        'bsnes_mode7_scale': '4x',
+      },
+      'quality': {
+        'bsnes_ppu_fast': 'ON',
+        'bsnes_dsp_fast': 'OFF',
+        'bsnes_dsp_cubic': 'ON',
+        'bsnes_cpu_fastmath': 'OFF',
+        'bsnes_ppu_no_sprite_limit': 'ON',
+        'bsnes_mode7_scale': '6x',
+      },
+    },
+    'melonds': {
+      'perf': {
+        'melonds_threaded_renderer': 'enabled',
+        'melonds_audio_interpolation': 'Linear',
+        'melonds_audio_bitrate': '10-bit',
+      },
+      'balanced': {
+        'melonds_threaded_renderer': 'enabled',
+        'melonds_audio_interpolation': 'Cosine',
+        'melonds_audio_bitrate': '10-bit',
+      },
+      'quality': {
+        'melonds_threaded_renderer': 'enabled',
+        'melonds_audio_interpolation': 'Cubic',
+        'melonds_audio_bitrate': '16-bit',
+      },
+    },
+  };
+
+  /// True on Windows (and macOS, which uses the same desktop path in this app).
+  static bool get isDesktop =>
+      defaultTargetPlatform == TargetPlatform.windows ||
+      defaultTargetPlatform == TargetPlatform.macOS;
+
+  /// The table for the platform the app is running on.
+  static Map<String, Map<String, Map<String, String>>> get _data => isDesktop
+      ? _windows
+      : (IosCoreSettings.isIos ? IosCorePresets.table(_android) : _android);
+
+  /// One-line caveat shown under the quick-setup buttons, or null. Only things the user could
+  /// not guess from the preset names.
+  static String? noteFor(String coreLibName) {
+    if (IosCoreSettings.isIos) return IosCorePresets.note(coreLibName);
+    final k = _keyFor(coreLibName);
+    if (k == 'swanstation') {
+      return isDesktop
+          ? 'Performance uses the Software renderer. Balanced and Quality switch to OpenGL, '
+                'which is what makes the resolution, PGXP and filter settings work.'
+          : 'Resolution, PGXP and texture filter only work with the OpenGL renderer '
+                '(Renderer option). The default Software renderer ignores them.';
+    }
+    if (k == 'ppsspp' && isDesktop) {
+      return 'Uses the OpenGL renderer. Quality is capped at 5x because the finished frame '
+          'is copied back to the window every frame.';
+    }
+    return null;
+  }
 
   static String? _keyFor(String coreLibName) {
     final c = coreLibName.toLowerCase();

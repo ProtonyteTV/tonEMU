@@ -32,9 +32,70 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 
 # Add dependency libraries and include directories. Add any application-specific
 # dependencies here.
-target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
+target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app flutter_wrapper_plugin)
 target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
+
+# ───────────────────────── tonEMU native core (added) ─────────────────────────
+# libretro.h may sit in windows/third_party/libretro/ or directly in windows/third_party/.
+# The first folder that contains it is used; if neither does, configuring stops with a clear message.
+set(TONEMU_LIBRETRO_INC "")
+foreach(_cand
+    "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libretro"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../third_party")
+  if(NOT TONEMU_LIBRETRO_INC AND EXISTS "${_cand}/libretro.h")
+    set(TONEMU_LIBRETRO_INC "${_cand}")
+  endif()
+endforeach()
+if(NOT TONEMU_LIBRETRO_INC)
+  message(FATAL_ERROR
+    "libretro.h not found. Put it in windows/third_party/ or windows/third_party/libretro/")
+endif()
+
+# `flutter run` builds Debug: /Od + /RTC1 + /JMC make the per-frame pixel loops (frame copy, flip,
+# colour conversion, filters) many times slower than Release, so a game that is fine in --release
+# stutters in debug. Optimise the native code even there. /RTC1 cannot be combined with /O2, so it is
+# removed from the Debug flags of this directory (the runner exe and tonemu_core).
+if(MSVC)
+  foreach(_v CMAKE_CXX_FLAGS_DEBUG CMAKE_C_FLAGS_DEBUG)
+    string(REGEX REPLACE "/RTC[1csu]+" "" ${_v} "${${_v}}")
+    string(REGEX REPLACE "/Ob0" "" ${_v} "${${_v}}")
+    string(REGEX REPLACE "/Od" "" ${_v} "${${_v}}")
+  endforeach()
+endif()
+
+add_library(tonemu_core STATIC
+  "tonemu_core/src/core_options.cpp"
+  "tonemu_core/src/system_profile_writer.cpp"
+  "tonemu_core/src/libretro_host.cpp"
+  "tonemu_core/src/tonemu_plugin.cpp"
+)
+target_compile_features(tonemu_core PUBLIC cxx_std_17)
+if(MSVC)
+  # The sources contain UTF-8 comments; without this MSVC decodes them with the system code page (C4819).
+  target_compile_options(tonemu_core PRIVATE /utf-8)
+  target_compile_options(tonemu_core PRIVATE $<$<CONFIG:Debug>:/O2 /Ob2 /Oi /JMC->)
+endif()
+target_compile_definitions(tonemu_core PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+target_include_directories(tonemu_core PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/tonemu_core/src"
+  "${TONEMU_LIBRETRO_INC}")
+target_link_libraries(tonemu_core PUBLIC
+  flutter flutter_wrapper_app flutter_wrapper_plugin xinput windowscodecs ole32 shell32 uuid winmm opengl32 gdi32 user32)
+target_link_libraries(${BINARY_NAME} PRIVATE tonemu_core)
+
+# ───────────────────────── libretro core DLLs ─────────────────────────
+# Put the *_libretro.dll files in windows/cores/. They are copied to <exe folder>/cores/ on EVERY
+# build (also when the exe itself did not need relinking), which is where the app loads them from.
+set(TONEMU_CORES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../cores")
+file(MAKE_DIRECTORY "${TONEMU_CORES_DIR}") # so the copy below never fails on a missing folder
+add_custom_target(tonemu_copy_cores ALL
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+    "${TONEMU_CORES_DIR}"
+    "$<TARGET_FILE_DIR:${BINARY_NAME}>/cores"
+  COMMENT "Copying libretro cores")
+# No add_dependencies(${BINARY_NAME} ...) here: $<TARGET_FILE_DIR:xemu> above already makes this
+# target depend on the exe, and the reverse dependency would form a cycle.

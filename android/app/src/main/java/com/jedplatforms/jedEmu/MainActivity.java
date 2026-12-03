@@ -99,6 +99,11 @@ public class MainActivity extends FlutterActivity {
         super.configureFlutterEngine(flutterEngine);
 
         factory = new EmulatorViewFactory(this);
+        // The game view can be disposed by Flutter without "stopGame" (route popped, crash path).
+        // The mirror would then keep polling a dead view forever and drain the battery.
+        factory.setOnCurrentReleased(() -> {
+            if (mirror != null) { mirror.stop(); mirror = null; }
+        });
         textures = flutterEngine.getRenderer();
         flutterEngine.getPlatformViewsController().getRegistry()
             .registerViewFactory("xemu_game_surface", factory);
@@ -989,7 +994,7 @@ public class MainActivity extends FlutterActivity {
                 // core is live, and an exception here must never take the whole app down.
                 try {
                     GameSession cur = factory == null ? null : factory.getReadySession();
-                    releaseAllInput(cur);
+                    releasePads(cur); // on-screen buttons and the touch pointer keep working
                 } catch (Throwable t) {
                     android.util.Log.w("tonEmuPad", "release on pad removal failed", t);
                 }
@@ -1002,7 +1007,6 @@ public class MainActivity extends FlutterActivity {
         im.registerInputDeviceListener(deviceListener, ui);
     }
 
-    /** Headphones unplugged / Bluetooth audio dropped: let Flutter auto-pause. */
     /**
      * Android sends ACTION_BATTERY_LOW once when the battery drops to its "low" level (about 15%).
      * Flutter then writes the auto-save slot, so a phone that dies mid-game loses nothing.
@@ -1021,6 +1025,7 @@ public class MainActivity extends FlutterActivity {
         }
     }
 
+    /** Headphones unplugged / Bluetooth audio dropped: let Flutter auto-pause. */
     private void registerNoisyReceiver() {
         if (noisyReceiver != null) return;
         noisyReceiver = new BroadcastReceiver() {
@@ -1062,6 +1067,19 @@ public class MainActivity extends FlutterActivity {
             catch (Throwable ignored) { }
         }
         touchActive = false;
+    }
+
+    /**
+     * Releases only what PHYSICAL pads hold. Unplugging a controller used to call releaseAllInput(),
+     * which also let go of the on-screen buttons, sticks and the DS/3DS touch pointer the player
+     * was still using with a finger.
+     */
+    private void releasePads(GameSession s) {
+        for (int port = 0; port < 4; port++) {
+            try { releasePort(s, port); } catch (Throwable ignored) { }
+        }
+        held.clear();
+        selectHeld = false;
     }
 
     private void dispatchTouch(GLRetroView v, int action, float px, float py) {

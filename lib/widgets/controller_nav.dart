@@ -4,9 +4,12 @@
 //   D-pad / arrows : move focus        A / Enter : activate
 //   B              : back / close      L1 / R1   : previous / next console filter (library)
 
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
+import '../services/emulator_bridge.dart';
 import '../services/theme_service.dart';
 
 /// Lets a gamepad button pop the current route (dialogs, sheets, settings screens).
@@ -14,6 +17,42 @@ final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 
 class PadBackIntent extends Intent {
   const PadBackIntent();
+}
+
+StreamSubscription<String>? _padNavSub;
+
+/// Windows: turns the gamepad events sent by the native plugin into the same intents the
+/// keyboard / Android pad already trigger, so a controller can browse the whole app.
+/// Safe to call more than once; does nothing until the native side sends events.
+void installPadNavigation() {
+  if (_padNavSub != null) return;
+  _padNavSub = EmulatorBridge.nav.listen((name) {
+    final ctx =
+        FocusManager.instance.primaryFocus?.context ??
+        appNavigatorKey.currentContext;
+    if (ctx == null) return;
+    final Intent? intent = switch (name) {
+      'up' => const DirectionalFocusIntent(TraversalDirection.up),
+      'down' => const DirectionalFocusIntent(TraversalDirection.down),
+      'left' => const DirectionalFocusIntent(TraversalDirection.left),
+      'right' => const DirectionalFocusIntent(TraversalDirection.right),
+      'a' => const ActivateIntent(),
+      'b' => const PadBackIntent(),
+      _ => null,
+    };
+    if (intent == null) return;
+    final focus = FocusManager.instance.primaryFocus;
+    // Nothing focused yet (first press after a screen opens): focus the first thing instead.
+    if (focus == null && intent is DirectionalFocusIntent) {
+      FocusManager.instance.rootScope.nextFocus();
+      return;
+    }
+    if (Actions.maybeFind<Intent>(ctx, intent: intent) != null) {
+      Actions.maybeInvoke(ctx, intent);
+    } else if (intent is PadBackIntent) {
+      appNavigatorKey.currentState?.maybePop();
+    }
+  });
 }
 
 /// Flutter's default shortcuts plus the gamepad buttons.

@@ -6,7 +6,7 @@ import '../services/app_settings.dart';
 import 'settings_kit.dart';
 
 /// The "Library" section of the settings home page (which shelves the library shows, cover art).
-/// Moved out of Display & Controls. Self-contained: it loads and saves [AppSettings] itself.
+/// Moved out of the Display screen. Self-contained: it loads and saves [AppSettings] itself.
 class LibrarySettingsGroup extends StatefulWidget {
   const LibrarySettingsGroup({super.key});
 

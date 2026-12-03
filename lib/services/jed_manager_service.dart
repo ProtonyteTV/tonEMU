@@ -215,7 +215,7 @@ class JedManagerService {
       final sys = ConsoleSystem.forFile(name);
       if (sys == null) continue;
       final ext = name.contains('.') ? name.split('.').last.toLowerCase() : '';
-      if (referenced.contains(f.path.toLowerCase()) &&
+      if (referenced.contains(ImportService.pathKey(f.path)) &&
           !const {'cue', 'gdi', 'ccd', 'mds'}.contains(ext)) {
         continue;
       }
@@ -311,8 +311,10 @@ class JedManagerService {
   static SaveKind _kindOf(String rest, bool inStates) {
     final l = rest.toLowerCase();
     if (l.endsWith('.bak')) return SaveKind.backup;
-    if (l == 'auto.state' || l.endsWith('.auto.state')) return SaveKind.autoState;
-    if (l == 'undo.state' || l.endsWith('.undo.state')) return SaveKind.undoState;
+    if (l == 'auto.state' || l.endsWith('.auto.state'))
+      return SaveKind.autoState;
+    if (l == 'undo.state' || l.endsWith('.undo.state'))
+      return SaveKind.undoState;
     if (l.endsWith('.state') || inStates) return SaveKind.state;
     if (l.endsWith('.srm') || l == 'srm') return SaveKind.battery;
     return SaveKind.other;

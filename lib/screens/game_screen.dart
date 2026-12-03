@@ -8,6 +8,8 @@ import 'dart:ui' show DisplayFeature, DisplayFeatureState, DisplayFeatureType;
 
 import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoIcons;
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/gestures.dart'
+    show PointerDeviceKind, kPrimaryMouseButton;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -20,14 +22,17 @@ import '../services/app_settings.dart';
 import '../services/cheat_db.dart';
 import '../services/core_settings.dart';
 import '../services/emulator_bridge.dart';
+import '../services/keyboard_bindings.dart';
 import '../services/theme_service.dart';
 import '../widgets/menu_widgets.dart';
 import '../widgets/settings_kit.dart';
 import '../services/jed_time_machine.dart';
 import '../widgets/jed_time_machine_sheet.dart';
 import '../widgets/fold_support.dart';
+import '../widgets/filtered_texture.dart';
 import '../widgets/touch_controls.dart';
 import 'cheat_browser_sheet.dart';
+import 'keyboard_settings_screen.dart';
 import 'core_settings_screen.dart';
 
 // ───────────────────────── Controls model ─────────────────────────
@@ -240,6 +245,11 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
   // the picture it is really drawing (tall instead of wide) or a rotated game shows up small.
   Timer? _wsAspectTimer;
   bool _wsRotated = false;
+
+  // Windows / macOS: width / height of the frame the core is really drawing. The texture is shown
+  // at this shape (letterboxed) so it can never be stretched to a layout box of another shape.
+  Timer? _desktopAspectTimer;
+  double? _desktopAspect;
   Map<ScreenContext, ScreenProfile> _profiles = {};
   List<Cheat> _cheats = [];
   Map<String, String> _coreOverrides = {};
@@ -263,11 +273,20 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
   int _tmPlaySec =
       0; // seconds of real play covered by the jedTimeMachine so far
   bool _tmNotified = false;
+  AppLifecycleState _prevLifecycle = AppLifecycleState.resumed;
+  DateTime _lastLeaveSave = DateTime.fromMillisecondsSinceEpoch(0);
   // True while the "continue or start new?" prompt is up: background auto-saves must not
   // overwrite the snapshot the player is still deciding about.
   bool _awaitingResumeChoice = false;
 
   int? _touchPointer;
+  final Set<KeyAction> _kbDown =
+      <KeyAction>{}; // keyboard keys held right now (Windows / macOS)
+  // Last position sent for each analog stick driven by keys (left / right), so only changes go out.
+  final Map<int, Offset> _kbStickSent = <int, Offset>{};
+  int?
+  _desktopTex; // Windows / macOS: Flutter texture the native core draws into
+  bool _desktopStarting = false;
 
   /// States are only valid for the core that wrote them (see StatePaths).
   String get _coreKey => StatePaths.coreKey(widget.coreFile);
@@ -320,6 +339,12 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     _screenMode = widget.system.defaultScreenMode;
     WidgetsBinding.instance.addObserver(this);
+    if (KeyboardBindings.supported) {
+      // Only the buttons this console has react, with the keys saved for it.
+      KeyboardBindings.instance.useSystem(widget.system.type, notify: false);
+      unawaited(KeyboardBindings.instance.load());
+      HardwareKeyboard.instance.addHandler(_onKeyboardEvent);
+    }
     _playClock.start();
     _startWsRotationWatch();
     _playFlushTimer = Timer.periodic(const Duration(seconds: 60), (_) {
@@ -359,6 +384,11 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
     _initStep = 'loading app settings';
     await _settings.load();
     if (!mounted) return;
+    // Each game remembers the save slot you last picked.
+    try {
+      final sp = _prefs ?? await SharedPreferences.getInstance();
+      _slot = (sp.getInt('slot_$_romName') ?? 1).clamp(1, kSaveSlots);
+    } catch (_) {}
     _initStep = 'setting up input';
     await _setupInput();
     if (!mounted)
@@ -480,8 +510,11 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    HardwareKeyboard.instance.removeHandler(_onKeyboardEvent);
+    _releaseKeyboard();
     _layoutRefreshTimer?.cancel();
     _wsAspectTimer?.cancel();
+    _desktopAspectTimer?.cancel();
     _playFlushTimer?.cancel();
     _autoSaveTimer?.cancel();
     _tmTimer?.cancel();
@@ -515,18 +548,31 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
       }
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive) {
+      _releaseKeyboard(); // window lost focus: no key may stay pressed
       _enterAutoPause();
       _playClock.stop();
       unawaited(_flushPlayTime());
       // The app may be killed while in the background, so keep the auto-save fresh.
-      if (state == AppLifecycleState.paused &&
+      // Android saves on `paused`. iOS saves on `inactive`, the last moment the app may still use the GPU
+      // (a GPU core's state cannot be written once the app is in the background); the native side wraps
+      // the write in a background task so it can finish. Only when LEAVING the foreground: `inactive`
+      // also fires again on the way back, and that must not write a state.
+      final leaving = _prevLifecycle == AppLifecycleState.resumed;
+      final saveNow = Platform.isIOS
+          ? (state == AppLifecycleState.inactive && leaving)
+          : state == AppLifecycleState.paused;
+      final now = DateTime.now();
+      if (saveNow &&
+          now.difference(_lastLeaveSave) > const Duration(seconds: 3) &&
           _autoSaveOnQuit &&
           _loaded &&
           !_quitting &&
           !widget.bootBios) {
+        _lastLeaveSave = now;
         unawaited(_saveState(0, silent: true));
       }
     }
+    _prevLifecycle = state;
   }
 
   /// Minutes of play (this session) at which the next break reminder is due.
@@ -651,6 +697,127 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
     );
   }
 
+  bool get _isPsxFamily =>
+      widget.system.type == ConsoleType.ps1 ||
+      widget.system.type == ConsoleType.psp;
+
+  /// Global "Swap A / B" combined with the PS1 / PSP menu toggle (the two cancel out if both are on).
+  /// Native applies it to the keyboard, gamepad and on-screen buttons alike.
+  bool get _effectiveSwapAB =>
+      _settings.swapAB != (_isPsxFamily && _settings.swapABPsx);
+
+  void _applyInputConfig() => EmulatorBridge.setInputConfig(
+    swapAB: _effectiveSwapAB,
+    swapXY: _settings.swapXY,
+    deadzone: _settings.deadzone,
+    comboHotkeys: _settings.comboHotkeys,
+  );
+
+  // ───────── Keyboard (Windows / macOS) ─────────
+
+  /// Keys the player mapped (see KeyboardBindings). Pad buttons go through the same call the
+  /// on-screen buttons use, so swap A/B, swap X/Y and the pause gate behave identically.
+  bool _onKeyboardEvent(KeyEvent event) {
+    if (!mounted) return false;
+    // F11 / Alt+Enter (fullscreen) are handled app-wide by DesktopHotkeys before this runs.
+    final action = KeyboardBindings.instance.actionFor(event.logicalKey);
+    if (action == null) return false;
+
+    if (event is KeyUpEvent) {
+      // Releases always go through, so a key held while a menu opened can never stay "down".
+      if (!_kbDown.remove(action)) return false;
+      final upCode = action.padCode;
+      if (upCode != null) {
+        EmulatorBridge.sendButton(upCode, false);
+      } else if (action.isStick) {
+        _sendKeyboardSticks();
+      }
+      return true;
+    }
+
+    // Menus, dialogs, sheets and edit modes own the keyboard while they are open.
+    if (!_loaded || _menuOpen || _quitting || _editMode || _screenEdit) {
+      return false;
+    }
+    if (ModalRoute.of(context)?.isCurrent == false) return false;
+
+    if (action.isStick) {
+      if (_kbDown.add(action)) _sendKeyboardSticks();
+      return true; // key repeat is swallowed: the stick is already pushed
+    }
+    final code = action.padCode;
+    if (code != null) {
+      if (_kbDown.add(action)) {
+        EmulatorBridge.sendButton(code, true);
+      }
+      return true; // key repeat is swallowed: the button is already held
+    }
+    final name = action.hotkeyName;
+    if (name != null && event is KeyDownEvent) _onHotkey(name);
+    return true;
+  }
+
+  /// Lets go of every keyboard button that is held (menu opened, window lost focus, leaving).
+  void _releaseKeyboard() {
+    if (_kbDown.isEmpty) return;
+    for (final a in _kbDown) {
+      final code = a.padCode;
+      if (code != null) EmulatorBridge.sendButton(code, false);
+    }
+    _kbDown.clear();
+    _sendKeyboardSticks(); // sticks go back to the centre
+  }
+
+  /// Turns the held stick keys into the two analog sticks (left / right). Opposite keys cancel,
+  /// two keys at right angles give a diagonal of full length. Only a changed position is sent.
+  void _sendKeyboardSticks() {
+    for (final src in const [
+      EmulatorBridge.analogLeft,
+      EmulatorBridge.analogRight,
+    ]) {
+      double x = 0, y = 0;
+      for (final a in _kbDown) {
+        if (a.stickSource != src) continue;
+        final d = a.stickDir;
+        if (d == null) continue;
+        x += d.$1;
+        y += d.$2;
+      }
+      if (x != 0 && y != 0) {
+        x *= 0.7071;
+        y *= 0.7071;
+      }
+      final next = Offset(x, y);
+      final last = _kbStickSent[src] ?? Offset.zero;
+      if (next == last) continue;
+      // Auto-paused ("press A / B to continue"): nothing may reach the game, but a release must.
+      if (EmulatorBridge.pauseGate && next != Offset.zero) continue;
+      _kbStickSent[src] = next;
+      EmulatorBridge.sendAnalog(src, x, y);
+    }
+  }
+
+  /// In-game menu: click a key row, press the new key. Works for every button of this console
+  /// and for the hotkeys, and takes effect at once.
+  Future<void> _rebindKey(BuildContext menuContext, KeyEntry entry) async {
+    final result = await showKeyCapture(menuContext, title: entry.title);
+    if (result == null || !mounted) return;
+    final kb = KeyboardBindings.instance;
+    if (result.clear) {
+      await kb.clear(entry.action);
+      return;
+    }
+    final key = result.key;
+    if (key == null) return;
+    final stolen = await kb.assign(entry.action, key);
+    if (stolen != null && mounted) {
+      _toast(
+        '${KeyboardBindings.describe(key)} moved from '
+        '${kb.layout.titleOf(stolen) ?? stolen.label} to ${entry.title}',
+      );
+    }
+  }
+
   // ───────── Gamepad / hotkeys / resume ─────────
 
   Future<void> _setupInput() async {
@@ -658,12 +825,14 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
     if (!mounted)
       return; // otherwise the listeners below are added after dispose and leak
     EmulatorBridge.setInputConfig(
-      swapAB: _settings.swapAB,
+      swapAB: _effectiveSwapAB,
       swapXY: _settings.swapXY,
       deadzone: _settings.deadzone,
       comboHotkeys: _settings.comboHotkeys,
     );
-    _gamepad = EmulatorBridge.gamepadConnected.value;
+    // On Windows / macOS the keyboard counts as the controller: no on-screen buttons.
+    _gamepad =
+        EmulatorBridge.gamepadConnected.value || KeyboardBindings.supported;
     EmulatorBridge.gamepadConnected.addListener(_onGamepadChanged);
     _hotkeySub = EmulatorBridge.hotkeys.listen(_onHotkey);
     EmulatorBridge.onGateRelease = _leaveAutoPause;
@@ -673,18 +842,20 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
     if (!mounted) return;
     final connected = EmulatorBridge.gamepadConnected.value;
     setState(() {
-      _gamepad = connected;
+      _gamepad = connected || KeyboardBindings.supported;
       _resolveScreenProfile();
     });
     if (_loaded) {
       // Rebuilding re-reads the SAVED layout, which would wipe unsaved edits while customizing.
       if (!_editMode) _rebuildControls();
       _scheduleLayoutRefresh();
-      _toast(
-        connected
-            ? 'Controller connected — touch controls hidden'
-            : 'Controller disconnected — touch controls restored',
-      );
+      if (!KeyboardBindings.supported) {
+        _toast(
+          connected
+              ? 'Controller connected — touch controls hidden'
+              : 'Controller disconnected — touch controls restored',
+        );
+      }
       if (!connected && _settings.pauseOnDisconnect)
         unawaited(_openQuickMenu());
     }
@@ -699,7 +870,8 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
     final tm = JedTimeMachine(romName: _romName);
     try {
       await tm.init();
-    } catch (_) {
+    } catch (e) {
+      debugPrint('[jedTM] init failed, jedTimeMachine will not run: $e');
       return;
     }
     if (!mounted) {
@@ -707,6 +879,7 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
       return;
     }
     _tm = tm;
+    debugPrint('[jedTM] timer started, every ${secs}s');
     _tmTimer = Timer.periodic(Duration(seconds: secs), (_) {
       if (!mounted ||
           !_loaded ||
@@ -714,8 +887,12 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
           _quitting ||
           _editMode ||
           _screenEdit ||
-          _awaitingResumeChoice ||
           !_playClock.isRunning) {
+        debugPrint(
+          '[jedTM] tick skipped: loaded=$_loaded menu=$_menuOpen quitting=$_quitting '
+          'edit=$_editMode screenEdit=$_screenEdit resumeChoice=$_awaitingResumeChoice '
+          'clockRunning=${_playClock.isRunning} autoPaused=$_autoPaused',
+        );
         return;
       }
       _tmPlaySec += secs;
@@ -803,6 +980,7 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
         _toggleFastForward();
       case 'nextSlot':
         setState(() => _slot = _slot % kSaveSlots + 1);
+        _rememberSlot();
         _toast('Save slot $_slot selected');
       case 'screenshot':
         unawaited(_takeScreenshot());
@@ -814,6 +992,8 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
         if (_settings.pauseOnDisconnect) unawaited(_openQuickMenu());
     }
   }
+
+  void _rememberSlot() => _prefs?.setInt('slot_$_romName', _slot);
 
   void _toggleFastForward() {
     setState(
@@ -847,10 +1027,11 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
       if (ok && _haptics) HapticFeedback.selectionClick();
       if (ok && _settings.screenshotToGallery) {
         final inGallery = await EmulatorBridge.exportToGallery(shotPath);
+        final album = Platform.isIOS ? 'Photos' : 'Gallery';
         _toast(
           inGallery
-              ? 'Screenshot saved to Gallery'
-              : 'Screenshot saved (Gallery copy failed)',
+              ? 'Screenshot saved to $album'
+              : 'Screenshot saved ($album copy failed)',
         );
       } else {
         _toast(ok ? 'Screenshot saved' : 'Screenshot failed');
@@ -877,32 +1058,41 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
       return;
     }
     var loaded = false;
-    // Only "the core is not ready yet" is retried. Once the core was ready and still refused the
-    // state, the data is not for this core: retrying just repeats the failure (and the core's
-    // error spam), so the first real failure is final.
-    for (var attempt = 0; attempt < 5 && !loaded; attempt++) {
-      if (!mounted || _quitting)
-        return; // flag stays set: nothing may overwrite the auto-save
-      if (await EmulatorBridge.waitUntilReady()) {
-        await Future<void>.delayed(
-          Duration(milliseconds: attempt == 0 ? 600 : 2500),
-        );
-        if (!mounted || _quitting) return;
-        loaded = await _loadState(
-          0,
-          undoable: false,
-          quiet: false,
-          announce: false,
-        );
-        break;
+    var reached = false; // the core was far enough along to judge the state
+    // A core refuses states for its first ~180 frames (about 3 s at full speed, far longer for a heavy
+    // PSP / 3DS game). That is "not ready yet", not "bad state": keep waiting for it, then try once.
+    final deadline = DateTime.now().add(const Duration(seconds: 120));
+    while (mounted && !_quitting && DateTime.now().isBefore(deadline)) {
+      if (!await EmulatorBridge.waitUntilReady()) continue;
+      if (await EmulatorBridge.stateSize() <= 0) {
+        await Future<void>.delayed(const Duration(seconds: 1));
+        continue;
       }
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      if (!mounted || _quitting) return;
+      reached = true;
+      loaded = await _loadState(
+        0,
+        undoable: false,
+        quiet: false,
+        announce: false,
+      );
+      debugPrint('[autosave] resume load -> ${loaded ? "ok" : "FAILED"}');
+      break;
     }
-    // Only a successful load lifts the protection. If it never worked, the old auto-save is
-    // kept as is instead of being replaced by the fresh boot state when the user quits.
+    if (!mounted || _quitting) return; // flag stays set: nothing may overwrite the auto-save
     if (loaded) {
       _awaitingResumeChoice = false;
       _offerStartOver();
+    } else if (reached) {
+      // The core was ready and still refused it (state from another build or other core options).
+      // Keep the old auto-save as a backup and let new auto-saves and jedTimeMachine work again,
+      // instead of blocking them for the whole session.
+      await _backupAutoSave();
+      _awaitingResumeChoice = false;
+      _toast('Old auto-save could not be loaded (kept as backup). New auto-saves are on.');
     }
+    // else: the core never got ready; the flag stays set so the old auto-save is not overwritten.
   }
 
   /// Copies the current auto-save to "<name>.auto.state.bak" (restorable from the library's
@@ -1890,8 +2080,12 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _saveState(int slot, {bool silent = false}) async {
-    if (slot == 0 && silent && _awaitingResumeChoice) return;
+    if (slot == 0 && silent && _awaitingResumeChoice) {
+      debugPrint('[autosave] skipped: waiting for the resume choice');
+      return;
+    }
     final ok = await EmulatorBridge.saveState(await _getStatePath(slot));
+    if (silent) debugPrint('[autosave] slot $slot -> ${ok ? "written" : "FAILED"}');
     if (ok && slot > 0) {
       final thumb = _menuSnapshot ?? await _captureThumb();
       final tf = File(await _getThumbPath(slot));
@@ -2438,6 +2632,7 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
   Future<void> _openQuickMenu() async {
     if (_menuOpen || _quitting) return;
     _menuOpen = true;
+    _releaseKeyboard();
     // Grab the picture while the surface is still live; it becomes the save-slot thumbnail.
     _menuSnapshot = await _captureThumb();
     if (!mounted || _quitting) {
@@ -2469,7 +2664,10 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
                 selected: _slot,
                 times: _slotTimes,
                 thumbs: _slotThumbs,
-                onSelect: (s) => setSheet(() => _slot = s),
+                onSelect: (s) {
+                  setSheet(() => _slot = s);
+                  _rememberSlot();
+                },
               ),
               MenuRow(
                 icon: Icons.save_rounded,
@@ -2501,9 +2699,10 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
             ],
           ),
         ),
+        // ── Playback: everything that changes how the game looks or runs right now ──
         _MenuPane(
           icon: Icons.tune_rounded,
-          title: 'Speed, video & audio',
+          title: 'Playback',
           child: MenuGroupCard(
             children: [
               MenuSegmentedRow<int>(
@@ -2529,6 +2728,7 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
                 icon: Icons.filter_b_and_w,
                 badgeColor: const Color(0xFFAF52DE),
                 title: 'Video filter',
+                subtitle: 'Tap to change',
                 value: _settings.filter.label,
                 active: _settings.filter != VideoFilter.none,
                 onTap: () {
@@ -2536,6 +2736,7 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
                       VideoFilter.values[(_settings.filter.index + 1) %
                           VideoFilter.values.length];
                   setSheet(() => _settings.filter = next);
+                  if (mounted) setState(() {}); // the picture behind the menu redraws with the new filter
                   _prefs?.setInt('set_filter', next.index);
                   EmulatorBridge.setShader(next.name);
                 },
@@ -2553,67 +2754,171 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
                       .label,
                   onTap: () => Navigator.pop(ctx, QuickAction.layout),
                 ),
-              MenuRow(
-                icon: Icons.restart_alt,
-                badgeColor: const Color(0xFFFF9500),
-                title: 'Reset game',
-                onTap: () => Navigator.pop(ctx, QuickAction.reset),
-              ),
             ],
           ),
         ),
+        // ── Controls: buttons, then on-screen (phone) or keyboard (desktop) ──
         _MenuPane(
           icon: Icons.gamepad_rounded,
-          title: 'On-screen controls',
-          child: MenuGroupCard(
+          title: 'Controls',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              MenuRow(
-                icon: Icons.gamepad,
-                badgeColor: const Color(0xFF007AFF),
-                title: _editMode ? 'Finish editing' : 'Customize',
-                active: _editMode,
-                onTap: () => Navigator.pop(ctx, QuickAction.customize),
-              ),
-              MenuSwitchRow(
-                icon: Icons.visibility_off,
-                badgeColor: const Color(0xFF8E8E93),
-                title: 'Hide controls',
-                value: _hideControls,
-                onChanged: (v) {
-                  setState(() => _hideControls = v);
-                  setSheet(() {});
-                },
-              ),
-              MenuSwitchRow(
-                icon: Icons.vibration,
-                badgeColor: const Color(0xFF34C759),
-                title: 'Haptic feedback',
-                value: _haptics,
-                onChanged: (v) {
-                  setState(() => _haptics = v);
-                  _prefs?.setBool('ui_haptics', v);
-                  setSheet(() {});
-                },
-              ),
-              MenuSliderRow(
-                title: 'Button opacity',
-                value: _opacity,
-                min: 0.2,
-                max: 1.0,
-                divisions: 8,
-                format: (v) => '${(v * 100).round()}%',
-                onChanged: (v) {
-                  setState(() => _opacity = v);
-                  setSheet(() {});
-                },
-                onChangeEnd: (v) => _prefs?.setDouble('ui_opacity', v),
-              ),
+              if (_isPsxFamily) ...[
+                const MenuSubhead('Buttons'),
+                MenuGroupCard(
+                  children: [
+                    MenuSwitchRow(
+                      icon: Icons.swap_horiz,
+                      badgeColor: const Color(0xFF5856D6),
+                      title: 'Swap ✕ / ○ (A / B)',
+                      subtitle: 'Confirm and cancel trade places',
+                      value: _settings.swapABPsx,
+                      onChanged: (v) {
+                        setSheet(() => _settings.swapABPsx = v);
+                        _prefs?.setBool('set_swap_ab_psx', v);
+                        _applyInputConfig();
+                      },
+                    ),
+                  ],
+                ),
+              ],
+              if (!isDesktopPlatform) ...[
+                const MenuSubhead('On-screen buttons'),
+                MenuGroupCard(
+                  children: [
+                    MenuRow(
+                      icon: Icons.gamepad,
+                      badgeColor: const Color(0xFF007AFF),
+                      title: _editMode
+                          ? 'Finish editing'
+                          : 'Move & resize buttons',
+                      active: _editMode,
+                      onTap: () => Navigator.pop(ctx, QuickAction.customize),
+                    ),
+                    MenuSwitchRow(
+                      icon: Icons.visibility_off,
+                      badgeColor: const Color(0xFF8E8E93),
+                      title: 'Hide buttons',
+                      value: _hideControls,
+                      onChanged: (v) {
+                        setState(() => _hideControls = v);
+                        setSheet(() {});
+                      },
+                    ),
+                    MenuSwitchRow(
+                      icon: Icons.vibration,
+                      badgeColor: const Color(0xFF34C759),
+                      title: 'Haptic feedback',
+                      value: _haptics,
+                      onChanged: (v) {
+                        setState(() => _haptics = v);
+                        _prefs?.setBool('ui_haptics', v);
+                        setSheet(() {});
+                      },
+                    ),
+                    MenuSliderRow(
+                      title: 'Button opacity',
+                      value: _opacity,
+                      min: 0.2,
+                      max: 1.0,
+                      divisions: 8,
+                      format: (v) => '${(v * 100).round()}%',
+                      onChanged: (v) {
+                        setState(() => _opacity = v);
+                        setSheet(() {});
+                      },
+                      onChangeEnd: (v) => _prefs?.setDouble('ui_opacity', v),
+                    ),
+                  ],
+                ),
+              ],
+              if (KeyboardBindings.supported)
+                ListenableBuilder(
+                  listenable: KeyboardBindings.instance,
+                  builder: (_, __) {
+                    final kb = KeyboardBindings.instance;
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        MenuSubhead(
+                          'Keyboard',
+                          hint:
+                              '${widget.system.shortName}: click a button, then press the key you want',
+                        ),
+                        for (final sec in kb.layout.sections) ...[
+                          MenuSubhead(sec.title),
+                          MenuGroupCard(
+                            children: [
+                              for (final e in sec.entries)
+                                MenuRow(
+                                  icon: sec.isHotkeys
+                                      ? Icons.bolt_rounded
+                                      : Icons.keyboard_rounded,
+                                  badgeColor: sec.isHotkeys
+                                      ? const Color(0xFFFF9500)
+                                      : const Color(0xFF8E8E93),
+                                  title: e.title,
+                                  subtitle: kb.isDefault(e.action)
+                                      ? null
+                                      : 'Changed',
+                                  value: kb.labelOf(e.action),
+                                  showChevron: false,
+                                  onTap: () => _rebindKey(ctx, e),
+                                ),
+                            ],
+                          ),
+                        ],
+                        const MenuSubhead('More'),
+                        MenuGroupCard(
+                          children: [
+                            MenuRow(
+                              icon: Icons.fullscreen_rounded,
+                              badgeColor: const Color(0xFF34C759),
+                              title: 'Fullscreen',
+                              value: 'F11 / Alt+Enter',
+                              showChevron: false,
+                              onTap: () => EmulatorBridge.toggleFullscreen(),
+                            ),
+                            MenuRow(
+                              icon: Icons.restart_alt_rounded,
+                              badgeColor: const Color(0xFFFF3B30),
+                              title: 'Reset ${widget.system.shortName} keys',
+                              danger: true,
+                              showChevron: false,
+                              onTap: () async {
+                                await kb.resetAll();
+                                _toast(
+                                  '${widget.system.shortName} keys reset to defaults',
+                                );
+                              },
+                            ),
+                            MenuRow(
+                              icon: Icons.edit_rounded,
+                              badgeColor: const Color(0xFF007AFF),
+                              title: 'Full key screen',
+                              onTap: () => Navigator.of(ctx).push(
+                                MaterialPageRoute<void>(
+                                  builder: (_) => KeyboardSettingsScreen(
+                                    system: widget.system.type,
+                                    lockSystem: true,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    );
+                  },
+                ),
             ],
           ),
         ),
+        // ── Cheats & core options ──
         _MenuPane(
-          icon: Icons.more_horiz_rounded,
-          title: 'More',
+          icon: Icons.code,
+          title: 'Cheats & options',
           child: MenuGroupCard(
             children: [
               MenuRow(
@@ -2626,8 +2931,18 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
                 icon: Icons.tune,
                 badgeColor: const Color(0xFF8E8E93),
                 title: 'Core options',
+                subtitle: 'Graphics, speed and other emulator settings',
                 onTap: () => Navigator.pop(ctx, QuickAction.coreOptions),
               ),
+            ],
+          ),
+        ),
+        // ── Restart & quit: the things that end or undo your progress, kept apart ──
+        _MenuPane(
+          icon: Icons.exit_to_app,
+          title: 'Restart & quit',
+          child: MenuGroupCard(
+            children: [
               MenuSwitchRow(
                 icon: Icons.auto_mode,
                 badgeColor: const Color(0xFF007AFF),
@@ -2639,14 +2954,13 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
                   setSheet(() {});
                 },
               ),
-            ],
-          ),
-        ),
-        _MenuPane(
-          icon: Icons.exit_to_app,
-          title: 'Session',
-          child: MenuGroupCard(
-            children: [
+              MenuRow(
+                icon: Icons.restart_alt,
+                badgeColor: const Color(0xFFFF9500),
+                title: 'Reset game',
+                subtitle: 'Restart from the beginning',
+                onTap: () => Navigator.pop(ctx, QuickAction.reset),
+              ),
               MenuRow(
                 icon: Icons.exit_to_app,
                 title: 'Quit game',
@@ -2736,7 +3050,8 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
                                       icon: panes[i].icon,
                                       label: panes[i].title,
                                       selected: i == sel,
-                                      danger: panes[i].title == 'Session',
+                                      danger:
+                                          panes[i].title == 'Restart & quit',
                                       onTap: () => setSheet(() => selPane = i),
                                     ),
                                 ],
@@ -2991,11 +3306,11 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
               Positioned.fromRect(
                 rect: _isFree
                     ? _freeRects(size, mq.padding)[1]
-                    : _visibleRect(rect),
+                    : _desktopPicture(_visibleRect(rect)),
                 child: _buildTouchLayer(
                   (_isFree
                           ? _freeRects(size, mq.padding)[1]
-                          : _visibleRect(rect))
+                          : _desktopPicture(_visibleRect(rect)))
                       .size,
                 ),
               ),
@@ -3299,9 +3614,9 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
             children: [
               Positioned.fromRect(
                 rect: box,
-                child: Texture(
+                child: FilteredTexture(
                   textureId: _mirrorTex!,
-                  filterQuality: FilterQuality.medium,
+                  filter: _settings.filter,
                 ),
               ),
             ],
@@ -3469,13 +3784,100 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
     }
   }
 
+  /// Windows / macOS: there is no platform view. The native plugin runs the core and paints the
+  /// picture into a Flutter texture, which is shown here once startGame has answered.
+  Widget _buildDesktopSurface(Map<String, dynamic> params) {
+    if (_desktopTex == null && !_desktopStarting) {
+      _desktopStarting = true;
+      unawaited(_startDesktopGame(params));
+    }
+    final id = _desktopTex;
+    if (id == null) return const ColoredBox(color: Colors.black);
+    final tex = FilteredTexture(textureId: id, filter: _settings.filter);
+    final fa = _desktopAspect;
+    // Free form and the cropped single-screen modes position the full picture themselves.
+    final selfPlaced =
+        _isFree || (widget.system.isDualScreen && _isCropMode(_screenMode));
+    if (fa == null || selfPlaced) return tex;
+    return Center(
+      child: AspectRatio(aspectRatio: fa, child: tex),
+    );
+  }
+
+  /// Windows / macOS: where the picture really sits inside [vis] once it is fitted at the frame's
+  /// own shape (see _buildDesktopSurface). The touch layer must cover exactly this, or clicks land
+  /// off target. Android and the self-placed modes: [vis] unchanged.
+  Rect _desktopPicture(Rect vis) {
+    final fa = _desktopAspect;
+    if (!usesNativeTexture ||
+        fa == null ||
+        _isFree ||
+        (widget.system.isDualScreen && _isCropMode(_screenMode))) {
+      return vis;
+    }
+    var w = vis.width;
+    var h = w / fa;
+    if (h > vis.height) {
+      h = vis.height;
+      w = h * fa;
+    }
+    return Rect.fromCenter(center: vis.center, width: w, height: h);
+  }
+
+  void _startDesktopAspectWatch() {
+    _desktopAspectTimer?.cancel();
+    _desktopAspectTimer = Timer.periodic(const Duration(milliseconds: 400), (
+      _,
+    ) async {
+      if (!mounted || _quitting) return;
+      final a =
+          await EmulatorBridge.getFrameAspect(); // null until the first frame
+      if (a == null || !mounted || _quitting) return;
+      final cur = _desktopAspect;
+      if (cur != null && (a - cur).abs() < 0.005) return;
+      setState(() => _desktopAspect = a);
+    });
+  }
+
+  Future<void> _startDesktopGame(Map<String, dynamic> params) async {
+    try {
+      final id = await EmulatorBridge.startGame({
+        'core': params['core'],
+        'romPath': params['romPath'],
+        'bootBios': params['bootBios'],
+        'layout': params['layout'],
+        'options': params['options'],
+        'regionOptions': params['regionOptions'],
+        'nickname': params['nickname'],
+        'birthMonth': params['birthMonth'],
+        'birthDay': params['birthDay'],
+        'root': StorageService.instance.rootDir.path,
+      });
+      if (!mounted) {
+        await EmulatorBridge.stopGame(); // left the screen while the core was starting
+        return;
+      }
+      setState(() => _desktopTex = id);
+      _startDesktopAspectWatch();
+    } on PlatformException catch (e) {
+      // _desktopStarting stays true: a failed core must not be retried on every rebuild.
+      if (mounted)
+        setState(
+          () => _initError = 'starting the core\n${e.message ?? e.code}',
+        );
+    }
+  }
+
   /// Hybrid-composition platform view (required for SurfaceView based GLRetroView).
   Widget _buildSurface() {
     final params = <String, dynamic>{
       'core': widget.coreFile,
       'romPath': widget.romFile?.path,
       'bootBios': widget.bootBios,
-      'vulkan': widget.useVulkan && widget.system.supportsVulkan,
+      'vulkan':
+          Platform.isAndroid &&
+          widget.useVulkan &&
+          widget.system.supportsVulkan, // Android only
       'layout': widget.system.isDualScreen ? _coreMode(_screenMode) : null,
       'options': _coreOverrides,
       'regionOptions': _regionOptions,
@@ -3485,6 +3887,7 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
       'birthMonth': _settings.birthMonth,
       'birthDay': _settings.birthDay,
     };
+    if (usesNativeTexture) return _buildDesktopSurface(params);
     return PlatformViewLink(
       viewType: _surfaceType,
       surfaceFactory: (context, controller) => AndroidViewSurface(
@@ -3516,10 +3919,16 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
       EmulatorBridge.sendTouch(action, m.dx, m.dy);
     }
 
-    return Listener(
+    final layer = Listener(
       behavior: HitTestBehavior.opaque,
       onPointerDown: (e) {
         if (_touchPointer != null) return;
+        // Mouse (Windows / macOS): only the left button is the "finger"; right and middle
+        // clicks do nothing. Real touch and pen always count.
+        if (e.kind == PointerDeviceKind.mouse &&
+            (e.buttons & kPrimaryMouseButton) == 0) {
+          return;
+        }
         _touchPointer = e.pointer;
         send(0, e.localPosition);
       },
@@ -3537,6 +3946,10 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
         send(2, e.localPosition);
       },
     );
+    // Desktop: a crosshair over the touch screen shows where the "stylus" is.
+    return isDesktopPlatform
+        ? MouseRegion(cursor: SystemMouseCursors.precise, child: layer)
+        : layer;
   }
 
   Widget _buildControl(ControlConfig c, Size screen) {

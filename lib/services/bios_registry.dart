@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'storage_service.dart';
+import 'zip_import.dart';
 
 /// How much a missing file matters.
 enum BiosNeed { required, recommended, optional }
@@ -474,17 +475,20 @@ class BiosRegistry {
   ) async {
     final lower = name.toLowerCase();
     if (lower.contains('ppsspp') || lower.contains('flash0')) {
-      final count = await _channel.invokeMethod<int>('extractPpssppZip', {
-        'path': path,
-      });
+      // Android unpacks natively; Windows / macOS use the Dart zip reader.
+      final count = Platform.isAndroid
+          ? await _channel.invokeMethod<int>('extractPpssppZip', {'path': path})
+          : await ZipImport.extractPpsspp(path, sys.path);
       report.ppssppFonts =
           (report.ppssppFonts < 0 ? 0 : report.ppssppFonts) + (count ?? 0);
       return;
     }
-    final raw = await _channel.invokeMethod<List<dynamic>>('importBiosZip', {
-      'path': path,
-      'lookup': zipLookup,
-    });
+    final raw = Platform.isAndroid
+        ? await _channel.invokeMethod<List<dynamic>>('importBiosZip', {
+            'path': path,
+            'lookup': zipLookup,
+          })
+        : await ZipImport.importBios(path, sys.path, zipLookup);
     final found = (raw ?? const []).map((e) => '$e').toList();
     if (found.isEmpty) {
       report.errors.add('$name: no known BIOS files inside this zip');

@@ -70,12 +70,37 @@ final class FileUtil {
     /** Deletes a file or a whole folder tree. Returns true if nothing is left. */
     static boolean deleteTree(File f) {
         if (f == null || !f.exists()) return true;
-        File[] kids = f.isDirectory() ? f.listFiles() : null;
+        // A symlink is removed as a link: recursing into it would delete the files it points to.
+        File[] kids = (f.isDirectory() && !isSymlink(f)) ? f.listFiles() : null;
         if (kids != null) for (File k : kids) deleteTree(k);
         return f.delete();
     }
 
+    /** True if [f] is a symbolic link (java.nio.file needs API 26, so compare canonical paths). */
+    static boolean isSymlink(File f) {
+        try {
+            File parent = f.getParentFile();
+            File probe = parent == null ? f : new File(parent.getCanonicalFile(), f.getName());
+            return !probe.getCanonicalFile().equals(probe.getAbsoluteFile());
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     static byte[] readAll(File f) throws IOException {
+        // Known size: one exact allocation. Growing a ByteArrayOutputStream up to a 100 MB PSP / 3DS
+        // save state needed about three times that much memory at once and could run out of it.
+        long len = f.length();
+        if (len > 0 && len < Integer.MAX_VALUE - 8) {
+            byte[] data = new byte[(int) len];
+            try (InputStream in = new FileInputStream(f)) {
+                int off = 0, n;
+                while (off < data.length && (n = in.read(data, off, data.length - off)) > 0) off += n;
+                if (off < data.length) return java.util.Arrays.copyOf(data, off); // file shrank
+                if (in.read() < 0) return data;
+                // the file grew while it was being read: use the general path below
+            }
+        }
         try (InputStream in = new FileInputStream(f);
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] b = new byte[8192];

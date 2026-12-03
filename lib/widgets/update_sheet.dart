@@ -200,8 +200,10 @@ class _UpdateSheetState extends State<_UpdateSheet>
                   ),
                 ),
               ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            // Wrap, not Row: three text buttons overflowed by a few pixels on narrow widths.
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 TextButton(
                   onPressed: _busy

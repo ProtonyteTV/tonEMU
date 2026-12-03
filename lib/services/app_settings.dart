@@ -46,6 +46,7 @@ class AppSettings {
   // Physical controller
   bool swapAB = false;
   bool swapXY = false;
+  bool swapABPsx = false; // extra A/B swap for PS1 / PSP only (in-game menu); stacks on swapAB
   double deadzone = 0.12;
   bool comboHotkeys = false; // Select + Start/R1/L1/Y
 
@@ -126,6 +127,7 @@ class AppSettings {
     autoHideTouch = p.getBool('set_autohide') ?? true;
     swapAB = p.getBool('set_swap_ab') ?? false;
     swapXY = p.getBool('set_swap_xy') ?? false;
+    swapABPsx = p.getBool('set_swap_ab_psx') ?? false;
     deadzone = p.getDouble('set_deadzone') ?? 0.12;
     comboHotkeys = p.getBool('set_combo') ?? false;
     autoSaveOnQuit = p.getBool('autosave_on_quit') ?? true;
@@ -173,6 +175,7 @@ class AppSettings {
     'set_autohide',
     'set_swap_ab',
     'set_swap_xy',
+    'set_swap_ab_psx',
     'set_deadzone',
     'set_combo',
     'autosave_on_quit',
@@ -229,6 +232,7 @@ class AppSettings {
       'set_autohide': autoHideTouch,
       'set_swap_ab': swapAB,
       'set_swap_xy': swapXY,
+      'set_swap_ab_psx': swapABPsx,
       'set_deadzone': deadzone,
       'set_combo': comboHotkeys,
       'autosave_on_quit': autoSaveOnQuit,

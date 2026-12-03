@@ -8,8 +8,44 @@ import '../services/core_catalog.dart';
 import '../services/core_hints.dart';
 import '../services/core_presets.dart';
 import '../services/core_settings.dart';
+import '../services/device_profile.dart';
 import '../services/emulator_bridge.dart';
 import '../services/theme_service.dart';
+
+/// "ppsspp_lazy_texture_caching" -> "Lazy texture caching". Cores that ship readable labels are
+/// left alone; only raw option keys used as labels get cleaned up.
+String _prettyLabel(String label) {
+  var t = label.trim();
+  if (t.isEmpty || t.contains(' ') || !(t.contains('_') || t.contains('-'))) {
+    return t;
+  }
+  final parts = t.split(RegExp(r'[_\-]')).where((e) => e.isNotEmpty).toList();
+  if (parts.length > 2) parts.removeAt(0); // drop the core prefix (ppsspp_, melonds_, ...)
+  t = parts.join(' ');
+  return t.isEmpty ? label : t[0].toUpperCase() + t.substring(1);
+}
+
+/// "enabled" -> "Enabled", "high_quality" -> "High quality". Only the text shown on screen; the value that
+/// is saved and sent to the core is never changed. Anything with capitals or digits is left alone.
+String _prettyValue(String v) {
+  if (v.isEmpty || !RegExp(r'^[a-z_]+$').hasMatch(v)) return v;
+  final t = v.replaceAll('_', ' ');
+  return t[0].toUpperCase() + t.substring(1);
+}
+
+/// Options with exactly two values that mean on / off are shown as a switch, not a picker.
+({String on, String off})? _asToggle(CoreOption o) {
+  if (o.values.length != 2) return null;
+  const onWords = {'enabled', 'on', 'true', 'yes'};
+  const offWords = {'disabled', 'off', 'false', 'no'};
+  String? on, off;
+  for (final v in o.values) {
+    final l = v.trim().toLowerCase();
+    if (onWords.contains(l)) on = v;
+    if (offWords.contains(l)) off = v;
+  }
+  return on != null && off != null ? (on: on, off: off) : null;
+}
 
 /// Edit every option of one emulator core with full Light & Dark mode support.
 class CoreSettingsScreen extends StatefulWidget {
@@ -30,8 +66,16 @@ class _CoreSettingsScreenState extends State<CoreSettingsScreen> {
   List<CoreOption> _options = [];
   Map<String, String> _overrides = {};
   AppliedPreset? _appliedPreset;
+  String? _suggestedPreset; // from this device's RAM / CPU / GPU (see DeviceProfile)
   String _query = '';
-  bool _onlyModified = false;
+  bool _advanced = false; // false: only options with a plain-English hint (or changed); true: everything
+  final ValueNotifier<int> _tick = ValueNotifier(0); // lets pushed category pages rebuild with this state
+
+  @override
+  void setState(VoidCallback fn) {
+    super.setState(fn);
+    _tick.value++;
+  }
   OptionCategory? _category;
   bool _loading = true;
   bool _fromCatalog = false;
@@ -48,12 +92,16 @@ class _CoreSettingsScreenState extends State<CoreSettingsScreen> {
   void initState() {
     super.initState();
     _load();
+    DeviceProfile.load().then((d) {
+      if (mounted && d != null) setState(() => _suggestedPreset = d.recommendedPreset);
+    });
   }
 
   @override
   void dispose() {
     _searchDebounce?.cancel();
     _searchCtrl.dispose();
+    _tick.dispose();
     super.dispose();
   }
 
@@ -95,9 +143,13 @@ class _CoreSettingsScreenState extends State<CoreSettingsScreen> {
       options.removeWhere((o) => o.key == renderer.key);
       options.add(renderer);
     }
-    options.sort(
-      (a, b) => a.label.toLowerCase().compareTo(b.label.toLowerCase()),
-    );
+    options.sort((a, b) {
+      final ha = CoreHints.of(a) == null ? 1 : 0, hb = CoreHints.of(b) == null ? 1 : 0;
+      if (ha != hb) return ha - hb; // explained options first
+      return _prettyLabel(a.label).toLowerCase().compareTo(
+        _prettyLabel(b.label).toLowerCase(),
+      );
+    });
     final applied = await CorePresets.loadApplied(widget.coreLibName);
     if (!mounted) return;
     setState(() {
@@ -143,6 +195,84 @@ class _CoreSettingsScreenState extends State<CoreSettingsScreen> {
 
   String _shown(CoreOption o) =>
       _overrides[o.key] ?? (o.current.isEmpty ? _default(o) : o.current);
+
+  /// Common options: the ones that come with a plain-English hint, plus anything you changed.
+  bool _isEssential(CoreOption o) =>
+      _overrides.containsKey(o.key) || CoreHints.of(o) != null;
+
+  /// Plain-language status under the "Quick setup" title.
+  String get _presetStatus {
+    final active = [
+      for (final p in CorePresets.presets)
+        if (_activePresets.contains(p.id)) p.label,
+    ];
+    if (active.isNotEmpty) return 'Using the ${active.join(' + ')} preset';
+    if (_overrides.isEmpty) return 'Using the core\'s default settings';
+    final n = _overrides.length;
+    return 'Custom: $n option${n == 1 ? '' : 's'} changed';
+  }
+
+  /// "Suggested for this device: Balanced", or null when nothing is suggested / it is already active.
+  String? get _suggestionLine {
+    final id = _suggestedPreset;
+    if (id == null || _activePresets.contains(id)) return null;
+    for (final p in CorePresets.presets) {
+      if (p.id == id) return 'Suggested for this device: ${p.label}';
+    }
+    return null;
+  }
+
+  Widget _restartPill(XEmuColors c) => Container(
+    margin: const EdgeInsets.only(left: 8),
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+    decoration: BoxDecoration(
+      color: c.secondaryFill,
+      borderRadius: BorderRadius.circular(6),
+    ),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(CupertinoIcons.arrow_clockwise, size: 10.5, color: c.secondaryText),
+        const SizedBox(width: 3),
+        Text(
+          'Restart needed',
+          style: TextStyle(fontSize: 10.5, color: c.secondaryText),
+        ),
+      ],
+    ),
+  );
+
+  /// Small "Reset to <default>" link under a changed option. Replaces the bare undo icon, which
+  /// also pushed the "tap to edit" chevron out of the row.
+  Widget _resetLink(CoreOption o, XEmuColors c) => Padding(
+    padding: const EdgeInsets.only(top: 2),
+    child: GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _reset(o),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(CupertinoIcons.arrow_uturn_left, size: 12, color: c.accent),
+            const SizedBox(width: 4),
+            Flexible(
+              child: Text(
+                'Reset to ${_prettyValue(_default(o))}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: c.accent,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
 
   /// True while a live change is being sent to the core: extra taps are ignored so changes can
   /// never pile up on a core that is still rebuilding its renderer.
@@ -359,7 +489,7 @@ class _CoreSettingsScreenState extends State<CoreSettingsScreen> {
         context: context,
         builder: (ctx) => AlertDialog(
           backgroundColor: c.cardBg,
-          title: Text(o.label, style: TextStyle(color: c.primaryText)),
+          title: Text(_prettyLabel(o.label), style: TextStyle(color: c.primaryText)),
           content: TextField(
             controller: ctrl,
             autofocus: true,
@@ -389,101 +519,19 @@ class _CoreSettingsScreenState extends State<CoreSettingsScreen> {
     _ => CupertinoIcons.sparkles,
   };
 
-  Widget _presetBar(XEmuColors c) {
-    IconData icon(String id) => _presetIcon(id);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-      child: Row(
-        children: [
-          for (final p in CorePresets.presets)
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                child: GestureDetector(
-                  onTap: () => _applyPreset(p),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                    decoration: BoxDecoration(
-                      color: _activePresets.contains(p.id)
-                          ? c.accent.withValues(alpha: 0.12)
-                          : c.cardBg,
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: _activePresets.contains(p.id)
-                            ? c.accent
-                            : c.hairline,
-                        width: _activePresets.contains(p.id) ? 1.4 : 0.6,
-                      ),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(icon(p.id), size: 19, color: c.accent),
-                        const SizedBox(height: 3),
-                        Text(
-                          p.label,
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                            color: c.primaryText,
-                          ),
-                        ),
-                        Text(
-                          p.hint,
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            color: c.secondaryText,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
+  /// The hint stays the same for every preset; the one that fits this phone / PC gets a star and is
+  /// named in the status line instead (a preset used to lose its hint when it was the suggested one).
+  String _hintFor(CorePreset p) => p.hint;
 
-  Widget _filterRow(XEmuColors c) {
-    final present = OptionCategory.values
-        .where((cat) => _options.any((o) => _catOf(o) == cat))
-        .toList();
-    return SizedBox(
-      height: 44,
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-        children: [
-          ChoiceChip(
-            label: const Text('All'),
-            selected: _category == null && !_onlyModified,
-            onSelected: (_) => setState(() {
-              _category = null;
-              _onlyModified = false;
-            }),
-          ),
-          const SizedBox(width: 6),
-          FilterChip(
-            avatar: const Icon(CupertinoIcons.pencil, size: 14),
-            label: Text('Modified (${_overrides.length})'),
-            selected: _onlyModified,
-            onSelected: (v) => setState(() => _onlyModified = v),
-          ),
-          for (final cat in present) ...[
-            const SizedBox(width: 6),
-            ChoiceChip(
-              avatar: Icon(cat.icon, size: 15),
-              label: Text(cat.label),
-              selected: _category == cat,
-              onSelected: (v) => setState(() => _category = v ? cat : null),
-            ),
-          ],
-        ],
-      ),
-    );
-  }
+  // ───────── Option counts ─────────
+
+  List<CoreOption> get _listable => _options.where((o) => !o.isRegion).toList();
+  int get _commonCount => _listable.where(_isEssential).length;
+  int get _changedCount =>
+      _listable.where((o) => _overrides.containsKey(o.key)).length;
+
+  /// "Common" only makes sense for long lists that really have something to hide.
+  bool get _hasCommon => _commonCount >= 4 && _commonCount < _listable.length;
 
   // ───────── Landscape helpers ─────────
 
@@ -520,15 +568,33 @@ class _CoreSettingsScreenState extends State<CoreSettingsScreen> {
     ),
   );
 
-  String get _infoText => _fromCatalog
-      ? 'Common options. The full list appears after you play a game with this core once. Region is always US.'
-      : widget.live
-      ? 'Region is always US. Changes apply to the running game and are saved for this core.'
-      : 'Region is always US. Saved for every game on this core; some only apply after restarting the game.';
+  /// How changes behave. Shown once, at the bottom of the list, instead of above it.
+  String get _infoText => widget.live
+      ? 'Changes apply right away, except options marked "Restart needed".'
+      : 'Saved for every game that uses this core.';
 
-  Widget _presetList(XEmuColors c) => Padding(
-    padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
-    child: Container(
+  /// Only when the list is the built-in starter list, because that changes what the person sees.
+  Widget _catalogBanner(XEmuColors c) {
+    if (!_fromCatalog) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(CupertinoIcons.info, size: 14, color: c.secondaryText),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              'Starter list. Play a game with this core once to see every option.',
+              style: TextStyle(fontSize: 12, color: c.secondaryText),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _presetCard(XEmuColors c) => Container(
       decoration: BoxDecoration(
         color: c.cardBg,
         borderRadius: BorderRadius.circular(14),
@@ -561,17 +627,27 @@ class _CoreSettingsScreenState extends State<CoreSettingsScreen> {
                     ),
                     const SizedBox(width: 12),
                     Expanded(
-                      child: Text(
-                        CorePresets.presets[i].label,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                          color: c.primaryText,
-                        ),
+                      child: Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              CorePresets.presets[i].label,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                                color: c.primaryText,
+                              ),
+                            ),
+                          ),
+                          if (CorePresets.presets[i].id == _suggestedPreset) ...[
+                            const SizedBox(width: 4),
+                            Icon(CupertinoIcons.star_fill, size: 11, color: c.accent),
+                          ],
+                        ],
                       ),
                     ),
                     Text(
-                      CorePresets.presets[i].hint,
+                      _hintFor(CorePresets.presets[i]),
                       style: TextStyle(fontSize: 11, color: c.secondaryText),
                     ),
                     if (_activePresets.contains(CorePresets.presets[i].id)) ...[
@@ -589,113 +665,7 @@ class _CoreSettingsScreenState extends State<CoreSettingsScreen> {
           ],
         ],
       ),
-    ),
   );
-
-  Widget _sideItem({
-    required IconData icon,
-    required String label,
-    required int count,
-    required bool selected,
-    required VoidCallback onTap,
-    required XEmuColors c,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 1.5),
-      child: Material(
-        color: selected ? c.accent.withValues(alpha: 0.14) : Colors.transparent,
-        borderRadius: BorderRadius.circular(10),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(10),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            child: Row(
-              children: [
-                Icon(
-                  icon,
-                  size: 16,
-                  color: selected ? c.accent : c.secondaryText,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                      color: selected ? c.accent : c.primaryText,
-                    ),
-                  ),
-                ),
-                Text(
-                  '$count',
-                  style: TextStyle(fontSize: 12, color: c.secondaryText),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// Landscape left pane: search, presets, category navigation. Scrolls on its own.
-  Widget _sidebar(XEmuColors c) {
-    final present = OptionCategory.values
-        .where((cat) => _options.any((o) => _catOf(o) == cat))
-        .toList();
-    return SingleChildScrollView(
-      physics: const BouncingScrollPhysics(),
-      padding: const EdgeInsets.only(bottom: 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _searchField(c, padding: const EdgeInsets.fromLTRB(12, 8, 12, 2)),
-          if (CorePresets.hasPresets(widget.coreLibName)) _presetList(c),
-          const SizedBox(height: 10),
-          _sideItem(
-            icon: CupertinoIcons.square_grid_2x2,
-            label: 'All',
-            count: _options.length,
-            selected: _category == null && !_onlyModified,
-            onTap: () => setState(() {
-              _category = null;
-              _onlyModified = false;
-            }),
-            c: c,
-          ),
-          _sideItem(
-            icon: CupertinoIcons.pencil,
-            label: 'Modified',
-            count: _overrides.length,
-            selected: _onlyModified,
-            onTap: () => setState(() => _onlyModified = !_onlyModified),
-            c: c,
-          ),
-          for (final cat in present)
-            _sideItem(
-              icon: cat.icon,
-              label: cat.label,
-              count: _options.where((o) => _catOf(o) == cat).length,
-              selected: _category == cat,
-              onTap: () =>
-                  setState(() => _category = _category == cat ? null : cat),
-              c: c,
-            ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(18, 12, 14, 0),
-            child: Text(
-              _infoText,
-              style: TextStyle(color: c.secondaryText, fontSize: 11.5),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 
   /// Only the rows on screen are built and laid out (a core can have 100+ options; the old
   /// ListView(children: ...) built every one of them on every rebuild).
@@ -707,286 +677,447 @@ class _CoreSettingsScreenState extends State<CoreSettingsScreen> {
         itemBuilder: (_, i) => items[i],
       );
 
-  /// Option groups as cards; [columns] > 1 lays tiles out side by side.
-  /// Each row is its own list item that draws its slice of the group card ([_CardSegment]),
-  /// so the card look is unchanged but the list can be lazy.
-  List<Widget> _groupWidgets(
-    List<CoreOption> visible,
-    XEmuColors c, {
-    required int columns,
-    required double margin,
-  }) {
-    final out = <Widget>[];
-    final byCat = <OptionCategory, List<CoreOption>>{};
-    for (final o in visible) {
-      byCat.putIfAbsent(_catOf(o), () => []).add(o);
-    }
-    for (final cat in OptionCategory.values) {
-      final group = byCat[cat];
-      if (group == null || group.isEmpty) continue;
-      out.add(_header(cat, c));
-      final rowCount = (group.length + columns - 1) ~/ columns;
-      for (var r = 0; r < rowCount; r++) {
-        final i = r * columns;
-        Widget row;
-        if (columns == 1) {
-          row = _tile(group[i], c);
-        } else {
-          final cells = <Widget>[];
-          for (var j = 0; j < columns; j++) {
-            if (j > 0) {
-              cells.add(
-                VerticalDivider(width: 0.5, thickness: 0.5, color: c.hairline),
-              );
-            }
-            final idx = i + j;
-            cells.add(
-              Expanded(
-                child: idx < group.length
-                    ? _tile(group[idx], c)
-                    : const SizedBox.shrink(),
-              ),
-            );
-          }
-          row = IntrinsicHeight(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: cells,
-            ),
-          );
-        }
-        out.add(
-          _CardSegment(
-            first: r == 0,
-            last: r == rowCount - 1,
-            margin: margin,
-            fill: c.cardBg,
-            line: c.hairline,
-            dividerIndent: columns == 1 ? 16 : 0,
-            child: row,
-          ),
-        );
-      }
-    }
-    if (out.isEmpty) {
-      out.add(
-        Padding(
-          padding: const EdgeInsets.all(32),
-          child: Center(
-            child: Text(
-              'Nothing matches.',
-              style: TextStyle(color: c.secondaryText),
+  /// Title line shared by every row: label, "restart" pill. Changed options are highlighted.
+  Widget _titleLine(CoreOption o, XEmuColors c, {required bool overridden}) {
+    final restart = widget.live && CoreSettings.needsRestart(o.key);
+    return Row(
+      children: [
+        Flexible(
+          child: Text(
+            _prettyLabel(o.label),
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w500,
+              color: overridden ? c.accent : c.primaryText,
             ),
           ),
         ),
-      );
-    }
-    out.add(const SizedBox(height: 32));
-    return out;
+        if (restart) _restartPill(c),
+      ],
+    );
   }
 
-  Widget _header(OptionCategory cat, XEmuColors c) => Padding(
-    padding: const EdgeInsets.fromLTRB(20, 18, 16, 6),
-    child: Row(
-      children: [
-        Icon(cat.icon, size: 15, color: c.accent),
-        const SizedBox(width: 7),
-        Text(
-          cat.label.toUpperCase(),
-          style: TextStyle(
-            color: c.secondaryText,
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-            letterSpacing: 0.7,
-          ),
-        ),
-      ],
-    ),
-  );
+  Widget _hintLine(CoreOption o, XEmuColors c) {
+    final hint = CoreHints.of(o);
+    if (hint == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 2),
+      child: Text(hint, style: TextStyle(fontSize: 12, color: c.secondaryText)),
+    );
+  }
 
   Widget _tile(CoreOption o, XEmuColors c) {
-    if (o.isRegion) {
-      return ListTile(
-        enabled: false,
-        leading: Icon(CupertinoIcons.lock, size: 18, color: c.secondaryText),
-        title: Text(o.label, style: TextStyle(color: c.secondaryText)),
-        subtitle: Text(
-          CoreSettings.usValue(o) ?? 'US (always)',
-          style: TextStyle(color: c.tertiaryText),
+    if (o.isRegion) return const SizedBox.shrink(); // fixed to US; explained in the list footer
+    final overridden = _overrides.containsKey(o.key);
+    final shown = _shown(o);
+
+    // On / off option -> a switch. One tap, no menu.
+    final toggle = _asToggle(o);
+    if (toggle != null) {
+      final on = shown == toggle.on;
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _titleLine(o, c, overridden: overridden),
+                  _hintLine(o, c),
+                  if (overridden) _resetLink(o, c),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            CupertinoSwitch(
+              value: on,
+              onChanged: (v) => _set(o, v ? toggle.on : toggle.off),
+            ),
+          ],
         ),
       );
     }
-    final overridden = _overrides.containsKey(o.key);
-    final shown = _shown(o);
-    final undo = overridden
-        ? IconButton(
-            tooltip: 'Reset to default',
-            icon: Icon(
-              CupertinoIcons.arrow_uturn_left,
-              size: 18,
-              color: c.accent,
-            ),
-            onPressed: () => _reset(o),
-          )
-        : null;
 
+    // Two or three choices -> all of them visible at once.
     if (o.values.length >= 2 && o.values.length <= 3) {
       return Padding(
         padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    o.label,
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w500,
-                      color: overridden ? c.accent : c.primaryText,
-                    ),
-                  ),
-                ),
-                ?undo,
-              ],
-            ),
-            if (CoreHints.of(o) != null)
-              Text(
-                CoreHints.of(o)!,
-                style: TextStyle(fontSize: 12, color: c.secondaryText),
-              ),
+            _titleLine(o, c, overridden: overridden),
+            _hintLine(o, c),
             const SizedBox(height: 6),
             Wrap(
               spacing: 8,
               children: [
                 for (final v in o.values)
                   ChoiceChip(
-                    label: Text(v),
+                    label: Text(_prettyValue(v)),
                     selected: shown == v,
                     onSelected: (_) => _set(o, v),
                   ),
               ],
             ),
+            if (overridden) _resetLink(o, c),
           ],
         ),
       );
     }
 
+    // Longer lists and free text -> the current value on the right, tap to change.
     return ListTile(
-      title: Text(
-        o.label,
-        style: TextStyle(
-          fontSize: 15,
-          fontWeight: FontWeight.w500,
-          color: c.primaryText,
-        ),
-      ),
+      title: _titleLine(o, c, overridden: overridden),
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            overridden
-                ? shown
-                : (o.current.isEmpty ? '$shown  ·  default' : shown),
-            style: TextStyle(
-              color: overridden ? c.accent : c.secondaryText,
-              fontSize: 13,
-            ),
-          ),
-          if (CoreHints.of(o) != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: Text(
-                CoreHints.of(o)!,
-                style: TextStyle(color: c.tertiaryText, fontSize: 11.5),
-              ),
-            ),
+          _hintLine(o, c),
+          if (overridden) _resetLink(o, c),
         ],
       ),
-      trailing:
-          undo ??
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 140),
+            child: Text(
+              _prettyValue(shown),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.end,
+              style: TextStyle(
+                fontSize: 14,
+                color: overridden ? c.accent : c.secondaryText,
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
           Icon(CupertinoIcons.chevron_right, size: 16, color: c.tertiaryText),
+        ],
+      ),
       onTap: () => _edit(o, c),
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final c = XEmuColors.of(context);
-    final q = _query.toLowerCase();
-    final visible = _options.where((o) {
-      if (_onlyModified && !_overrides.containsKey(o.key)) return false;
-      if (_category != null && _catOf(o) != _category) {
-        return false;
-      }
-      return q.isEmpty ||
-          o.label.toLowerCase().contains(q) ||
-          o.key.toLowerCase().contains(q);
-    }).toList();
+  // ───────── iOS-style grouped layout ─────────
+  //
+  // Settings-app structure: a short top page (search, quick setup, one row per category), and each
+  // category opens its own page of grouped rows. Nothing is hidden behind a button at the bottom.
 
-    final size = MediaQuery.sizeOf(context);
-    final wide = size.width >= 640 && size.width > size.height;
+  Color _catColor(OptionCategory cat) => switch (cat) {
+    OptionCategory.video => const Color(0xFF0A84FF),
+    OptionCategory.performance => const Color(0xFFFF9F0A),
+    OptionCategory.audio => const Color(0xFFFF375F),
+    OptionCategory.input => const Color(0xFF30D158),
+    OptionCategory.system => const Color(0xFF8E8E93),
+    OptionCategory.other => const Color(0xFF636366),
+  };
 
-    final emptyState = Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Text(
-          'No options known for this core yet.\nLaunch any game with it once and they will appear here.',
-          textAlign: TextAlign.center,
-          style: TextStyle(color: c.secondaryText),
-        ),
+  /// Options the lists show now. "Advanced" off hides the ones without a plain-English hint.
+  List<CoreOption> get _pool => _advanced || !_hasCommon
+      ? _listable
+      : _listable.where(_isEssential).toList();
+
+  Widget _sectionHeader(String text, XEmuColors c) => Padding(
+    padding: const EdgeInsets.fromLTRB(32, 20, 16, 7),
+    child: Text(
+      text.toUpperCase(),
+      style: TextStyle(fontSize: 12.5, color: c.secondaryText, letterSpacing: 0.3),
+    ),
+  );
+
+  Widget _sectionFooter(Widget child) =>
+      Padding(padding: const EdgeInsets.fromLTRB(32, 8, 32, 0), child: child);
+
+  /// One inset-grouped card made of [rows].
+  List<Widget> _section(
+    XEmuColors c,
+    List<Widget> rows, {
+    String? header,
+    Widget? footer,
+    double indent = 16,
+  }) => [
+    if (header != null) _sectionHeader(header, c),
+    if (header == null) const SizedBox(height: 20),
+    for (var i = 0; i < rows.length; i++)
+      _CardSegment(
+        first: i == 0,
+        last: i == rows.length - 1,
+        margin: 16,
+        fill: c.cardBg,
+        line: c.hairline,
+        dividerIndent: indent,
+        child: rows[i],
+      ),
+    if (footer != null) _sectionFooter(footer),
+  ];
+
+  Widget _navRow(
+    XEmuColors c, {
+    required IconData icon,
+    required Color color,
+    required String label,
+    required String detail,
+    required VoidCallback onTap,
+    bool dot = false,
+  }) => InkWell(
+    onTap: onTap,
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(16, 9, 14, 9),
+      child: Row(
+        children: [
+          Container(
+            width: 30,
+            height: 30,
+            decoration: BoxDecoration(
+              color: color,
+              borderRadius: BorderRadius.circular(7),
+            ),
+            child: Icon(icon, size: 18, color: const Color(0xFFFFFFFF)),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(fontSize: 16, color: c.primaryText),
+            ),
+          ),
+          if (dot)
+            Container(
+              width: 7,
+              height: 7,
+              margin: const EdgeInsets.only(right: 8),
+              decoration: BoxDecoration(color: c.accent, shape: BoxShape.circle),
+            ),
+          Text(detail, style: TextStyle(fontSize: 15, color: c.secondaryText)),
+          const SizedBox(width: 6),
+          Icon(CupertinoIcons.chevron_right, size: 15, color: c.tertiaryText),
+        ],
+      ),
+    ),
+  );
+
+  void _openPage(String title, bool Function(CoreOption) test, {String? empty}) {
+    Navigator.of(context).push(
+      CupertinoPageRoute(
+        builder: (_) => _OptionsPage(owner: this, title: title, test: test, empty: empty),
       ),
     );
+  }
 
-    Widget body;
-    if (_loading) {
-      body = const Center(child: CupertinoActivityIndicator());
-    } else if (_options.isEmpty) {
-      body = emptyState;
-    } else if (wide) {
-      // Landscape: persistent sidebar on the left, options (2 columns when roomy) on the right.
-      final sidebarWidth = (size.width * 0.32).clamp(250.0, 340.0);
-      body = SafeArea(
-        top: false,
-        bottom: false,
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SizedBox(width: sidebarWidth, child: _sidebar(c)),
-            VerticalDivider(width: 0.5, thickness: 0.5, color: c.hairline),
-            Expanded(
-              child: LayoutBuilder(
-                builder: (context, box) {
-                  final columns = box.maxWidth >= 640 ? 2 : 1;
-                  return _lazyList(
-                    _groupWidgets(visible, c, columns: columns, margin: 12),
-                    padding: const EdgeInsets.only(bottom: 8),
-                  );
-                },
+  bool _matches(CoreOption o, String q) =>
+      o.label.toLowerCase().contains(q) ||
+      o.key.toLowerCase().contains(q) ||
+      _prettyLabel(o.label).toLowerCase().contains(q);
+
+  /// Top page.
+  List<Widget> _rootItems(XEmuColors c) {
+    final q = _query.toLowerCase();
+    final out = <Widget>[_searchField(c), _catalogBanner(c)];
+
+    if (q.isNotEmpty) {
+      final hits = _listable.where((o) => _matches(o, q)).toList();
+      if (hits.isEmpty) {
+        out.add(
+          Padding(
+            padding: const EdgeInsets.all(40),
+            child: Center(
+              child: Text('No options match.', style: TextStyle(color: c.secondaryText)),
+            ),
+          ),
+        );
+      } else {
+        out.addAll(_section(c, [for (final o in hits) _tile(o, c)], header: 'Results'));
+      }
+      out.add(const SizedBox(height: 32));
+      return out;
+    }
+
+    if (CorePresets.hasPresets(widget.coreLibName)) {
+      final suggestion = _suggestionLine;
+      final note = CorePresets.noteFor(widget.coreLibName);
+      out.add(_sectionHeader('Quick setup', c));
+      out.add(Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: _presetCard(c)));
+      out.add(
+        _sectionFooter(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(_presetStatus, style: TextStyle(fontSize: 12.5, color: c.secondaryText)),
+              if (suggestion != null)
+                Text(suggestion, style: TextStyle(fontSize: 12.5, color: c.accent)),
+              if (note != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(note, style: TextStyle(fontSize: 12, color: c.secondaryText)),
+                ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    // Categories (and "Changed" when there is something to see).
+    final pool = _pool;
+    final rows = <Widget>[];
+    if (_changedCount > 0) {
+      rows.add(
+        _navRow(
+          c,
+          icon: CupertinoIcons.pencil,
+          color: c.accent,
+          label: 'Changed options',
+          detail: '$_changedCount',
+          onTap: () => _openPage(
+            'Changed options',
+            (o) => _overrides.containsKey(o.key),
+            empty: 'Nothing changed.\nEvery option is at its default.',
+          ),
+        ),
+      );
+    }
+    for (final cat in OptionCategory.values) {
+      final inCat = pool.where((o) => _catOf(o) == cat).toList();
+      if (inCat.isEmpty) continue;
+      rows.add(
+        _navRow(
+          c,
+          icon: cat.icon,
+          color: _catColor(cat),
+          label: cat.label,
+          detail: '${inCat.length}',
+          dot: inCat.any((o) => _overrides.containsKey(o.key)),
+          onTap: () => _openPage(cat.label, (o) => _catOf(o) == cat),
+        ),
+      );
+    }
+    if (rows.isNotEmpty) {
+      out.addAll(_section(c, rows, header: 'Options', indent: 60));
+    }
+
+    if (_hasCommon) {
+      out.addAll(
+        _section(
+          c,
+          [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Show advanced options',
+                      style: TextStyle(fontSize: 16, color: c.primaryText),
+                    ),
+                  ),
+                  CupertinoSwitch(
+                    value: _advanced,
+                    onChanged: (v) => setState(() => _advanced = v),
+                  ),
+                ],
               ),
             ),
           ],
+          footer: Text(
+            _advanced
+                ? 'Showing all ${_listable.length} options.'
+                : 'Showing the ${_commonCount} common options. Searching always looks at all ${_listable.length}.',
+            style: TextStyle(fontSize: 12.5, color: c.secondaryText),
+          ),
+        ),
+      );
+    }
+
+    out.addAll(
+      _section(
+        c,
+        [
+          InkWell(
+            onTap: _overrides.isEmpty ? null : _resetAll,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 13),
+              child: Center(
+                child: Text(
+                  'Reset All Options',
+                  style: TextStyle(
+                    fontSize: 16,
+                    color: _overrides.isEmpty
+                        ? c.tertiaryText
+                        : CupertinoColors.systemRed,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+        footer: Text(
+          '$_infoText\nHighlighted options differ from the core\'s default.\nRegion is always set to US.',
+          style: TextStyle(fontSize: 12, height: 1.4, color: c.secondaryText),
+        ),
+      ),
+    );
+    out.add(const SizedBox(height: 32));
+    return out;
+  }
+
+  /// A category page (or the "Changed" page): one grouped card of option rows.
+  List<Widget> _pageItems(XEmuColors c, bool Function(CoreOption) test, String? empty) {
+    final opts = _pool.where(test).toList();
+    if (opts.isEmpty) {
+      return [
+        Padding(
+          padding: const EdgeInsets.all(40),
+          child: Center(
+            child: Text(
+              empty ?? 'No options here.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: c.secondaryText),
+            ),
+          ),
+        ),
+      ];
+    }
+    return [
+      ..._section(c, [for (final o in opts) _tile(o, c)]),
+      _sectionFooter(
+        Text(
+          'Highlighted options differ from the core\'s default.',
+          style: TextStyle(fontSize: 12, color: c.secondaryText),
+        ),
+      ),
+      const SizedBox(height: 32),
+    ];
+  }
+
+  Widget _centered(Widget child) => SafeArea(
+    top: false,
+    bottom: false,
+    child: Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 640), child: child),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final c = XEmuColors.of(context);
+    final Widget body;
+    if (_loading) {
+      body = const Center(child: CupertinoActivityIndicator());
+    } else if (_options.isEmpty) {
+      body = Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            'No options known for this core yet.\nLaunch any game with it once and they will appear here.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: c.secondaryText),
+          ),
         ),
       );
     } else {
-      body = Column(
-        children: [
-          if (CorePresets.hasPresets(widget.coreLibName)) _presetBar(c),
-          _searchField(c),
-          _filterRow(c),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(18, 2, 18, 4),
-            child: Text(
-              _infoText,
-              style: TextStyle(color: c.secondaryText, fontSize: 12),
-            ),
-          ),
-          Expanded(
-            child: _lazyList(_groupWidgets(visible, c, columns: 1, margin: 16)),
-          ),
-        ],
-      );
+      body = _centered(_lazyList(_rootItems(c)));
     }
 
     return c.dotted(
@@ -995,21 +1126,53 @@ class _CoreSettingsScreenState extends State<CoreSettingsScreen> {
         appBar: AppBar(
           backgroundColor: c.pageBg,
           centerTitle: true,
-          toolbarHeight: wide ? 44 : null,
           title: Text(
             '${CoreSettings.coreTitle(widget.coreLibName)} Options',
             style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
           ),
-          actions: [
-            IconButton(
-              tooltip: 'Reset all',
-              onPressed: _overrides.isEmpty ? null : _resetAll,
-              icon: const Icon(CupertinoIcons.arrow_counterclockwise, size: 20),
-            ),
-          ],
         ),
         body: body,
       ),
+    );
+  }
+
+}
+
+/// A pushed category page. It reads everything from the main screen's state and rebuilds whenever
+/// that state changes, so a switch flipped here is applied and shown at once.
+class _OptionsPage extends StatelessWidget {
+  final _CoreSettingsScreenState owner;
+  final String title;
+  final bool Function(CoreOption) test;
+  final String? empty;
+  const _OptionsPage({
+    required this.owner,
+    required this.title,
+    required this.test,
+    this.empty,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: owner._tick,
+      builder: (ctx, _, _) {
+        final c = XEmuColors.of(ctx);
+        return c.dotted(
+          Scaffold(
+            backgroundColor: c.pageBg,
+            appBar: AppBar(
+              backgroundColor: c.pageBg,
+              centerTitle: true,
+              title: Text(
+                title,
+                style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
+              ),
+            ),
+            body: owner._centered(owner._lazyList(owner._pageItems(c, test, empty))),
+          ),
+        );
+      },
     );
   }
 }
@@ -1058,7 +1221,7 @@ class _PickerSheetState extends State<_PickerSheet> {
               child: Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  widget.option.label,
+                  _prettyLabel(widget.option.label),
                   style: TextStyle(
                     fontSize: 17,
                     fontWeight: FontWeight.w700,
@@ -1107,7 +1270,7 @@ class _PickerSheetState extends State<_PickerSheet> {
                 itemBuilder: (_, i) {
                   final v = values[i];
                   return ListTile(
-                    title: Text(v, style: TextStyle(color: c.primaryText)),
+                    title: Text(_prettyValue(v), style: TextStyle(color: c.primaryText)),
                     trailing: v == widget.selected
                         ? Icon(CupertinoIcons.checkmark_alt, color: c.accent)
                         : null,

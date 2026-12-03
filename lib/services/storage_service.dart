@@ -2,8 +2,10 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Central place for tonEMU's on-disk folders. EVERYTHING lives under one root:
 ///
@@ -27,6 +29,112 @@ class StorageService {
   );
 
   Directory? _root;
+
+  // ───────── custom ROMs folder (Windows) ─────────
+  static const String _customRomsKey = 'custom_roms_dir';
+  String? _customRoms; // the folder in use, when the user picked one
+  String? _customRomsMissing; // picked earlier but not there now (drive unplugged / folder deleted)
+
+  /// Bumped when the ROMs folder changes or a move into it finishes: the library reloads on it.
+  final ValueNotifier<int> romsRevision = ValueNotifier<int>(0);
+
+  /// Only desktop Windows lets the user choose where the games live.
+  static bool get supportsCustomRomsDir => Platform.isWindows;
+  bool get hasCustomRomsDir => _customRoms != null;
+
+  /// The folder the user chose that could not be found at start (the default is used meanwhile).
+  String? get customRomsUnavailable => _customRomsMissing;
+
+  Future<void> _loadCustomRoms() async {
+    _customRoms = null;
+    _customRomsMissing = null;
+    if (!supportsCustomRomsDir) return;
+    try {
+      final p = (await SharedPreferences.getInstance()).getString(_customRomsKey);
+      if (p == null || p.isEmpty) return;
+      if (await Directory(p).exists()) {
+        _customRoms = p;
+      } else {
+        _customRomsMissing = p;
+      }
+    } catch (_) {}
+  }
+
+  static String _norm(String p) {
+    var n = p.replaceAll('\\', '/').toLowerCase();
+    while (n.length > 1 && n.endsWith('/')) {
+      n = n.substring(0, n.length - 1);
+    }
+    return n;
+  }
+
+  static bool _isWithin(String child, String parent) =>
+      child == parent || child.startsWith('$parent/');
+
+  /// Sets (or, with null, clears) the ROMs folder. [moveExisting] moves the games already in the
+  /// current folder over, in the background (see [migration]). Returns null on success, otherwise a
+  /// message to show the user. Import, Wi-Fi transfer and the library all read [romsDir], so they
+  /// follow the change at once.
+  Future<String?> setCustomRomsDir(String? path, {bool moveExisting = false}) async {
+    if (!supportsCustomRomsDir) return 'This option is only available on Windows.';
+    if (_root == null) await init();
+    final old = romsDir;
+    Directory? target;
+    if (path != null) {
+      var p = path.trim();
+      while (p.length > 3 && (p.endsWith('\\') || p.endsWith('/'))) {
+        p = p.substring(0, p.length - 1);
+      }
+      if (p.isEmpty) return 'Choose a folder.';
+      final n = _norm(p);
+      final rootN = _norm(rootDir.path);
+      if (n == rootN) return 'Pick a dedicated folder, not the main tonEMU folder.';
+      for (final name in ['saves', 'states', 'system', 'screenshots']) {
+        if (_isWithin(n, _norm('${rootDir.path}/$name'))) {
+          return 'That folder is used for $name. Pick another one.';
+        }
+      }
+      final dir = Directory(p);
+      try {
+        await dir.create(recursive: true);
+        final probe = File('${dir.path}/.tonemu_write_test');
+        await probe.writeAsString('ok', flush: true);
+        await probe.delete();
+      } catch (_) {
+        return 'tonEMU cannot write to that folder. Pick another one (not read-only or protected).';
+      }
+      target = dir;
+    }
+    final newDir = target ?? defaultRomsDir;
+    final oldN = _norm(old.path), newN = _norm(newDir.path);
+    if (oldN == newN) return null;
+    if (moveExisting && (_isWithin(newN, oldN) || _isWithin(oldN, newN))) {
+      return 'The new folder cannot be inside the current one (or the other way round) when moving games.';
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    if (target == null) {
+      await prefs.remove(_customRomsKey);
+    } else {
+      await prefs.setString(_customRomsKey, target.path);
+    }
+    _customRoms = target?.path;
+    _customRomsMissing = null;
+    try {
+      if (!await newDir.exists()) await newDir.create(recursive: true);
+    } catch (_) {}
+
+    if (moveExisting) {
+      _migration = (_migration ?? Future<void>.value())
+          .then((_) async {
+            if (await old.exists()) await _mergeDir(old, newDir);
+          })
+          .catchError((_) {})
+          .whenComplete(() => romsRevision.value++);
+    }
+    romsRevision.value++;
+    return null;
+  }
   bool _hasAllFiles = false;
   bool _usingPublicRoot = false;
 
@@ -97,6 +205,7 @@ class StorageService {
 
     if (!await root.exists()) await root.create(recursive: true);
     _root = root;
+    await _loadCustomRoms();
 
     for (final d in [statesDir, savesDir, systemDir, romsDir, screenshotsDir]) {
       try {
@@ -243,6 +352,13 @@ class StorageService {
       final name = e.uri.pathSegments.where((s) => s.isNotEmpty).last;
       final target = '${dst.path}/$name';
       if (e is Directory) {
+        if (name == '.import_tmp' || name == '.wifi_incoming') {
+          // Scratch folders of an import: never moved into the new library.
+          try {
+            await e.delete(recursive: true);
+          } catch (_) {}
+          continue;
+        }
         await _mergeDir(e, Directory(target));
       } else if (e is File) {
         if (name.endsWith('.tmp') ||
@@ -266,9 +382,9 @@ class StorageService {
       await src.rename(target);
       return;
     } catch (_) {}
-    final tmpDir = Directory('${rootDir.path}/.migrate_tmp');
-    if (!await tmpDir.exists()) await tmpDir.create(recursive: true);
-    final tmp = File('${tmpDir.path}/${target.split('/').last}');
+    // The side file sits NEXT TO the target: the final rename must stay on one volume (the new
+    // ROMs folder can be on another drive than the tonEMU folder). ".cp" counts as half-written.
+    final tmp = File('$target.cp');
     try {
       await src.copy(tmp.path);
       if (await tmp.length() != await src.length()) {
@@ -305,6 +421,15 @@ class StorageService {
   Directory get statesDir => Directory('${rootDir.path}/states');
   Directory get savesDir => Directory('${rootDir.path}/saves');
   Directory get systemDir => Directory('${rootDir.path}/system');
-  Directory get romsDir => Directory('${rootDir.path}/roms');
+  Directory get defaultRomsDir => Directory('${rootDir.path}/roms');
+
+  /// Where the games live: the folder the user chose (Windows), otherwise `<tonEMU>/roms`.
+  Directory get romsDir {
+    final c = _customRoms;
+    return c != null ? Directory(c) : defaultRomsDir;
+  }
+
+  /// Human-readable ROMs folder for the Settings screen.
+  String get romsDisplayPath => _customRoms ?? '$displayPath/roms';
   Directory get screenshotsDir => Directory('${rootDir.path}/screenshots');
 }

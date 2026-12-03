@@ -1,5 +1,8 @@
 // lib/screens/core_list_screens.dart
+import 'dart:io' show Directory, File;
+
 import 'package:cupertino_ui/cupertino_ui.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -10,6 +13,7 @@ import '../services/bios_registry.dart';
 import '../services/core_presets.dart';
 import '../services/core_settings.dart';
 import '../services/emulator_bridge.dart';
+import '../services/keyboard_bindings.dart' show isDesktopPlatform;
 import '../services/storage_service.dart';
 import '../services/theme_service.dart';
 import 'about_screen.dart';
@@ -703,6 +707,103 @@ class _CoreListScreenState extends State<CoreListScreen> {
     nickCtrl.dispose();
   }
 
+  // ───────── ROMs folder (Windows) ─────────
+
+  Future<bool> _folderHasFiles(Directory d) async {
+    try {
+      if (!await d.exists()) return false;
+      await for (final e in d.list(followLinks: false)) {
+        if (e is File) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /// Lets the user keep their games in a folder of their own (another drive, an existing library).
+  /// The library, Import and Wi-Fi transfer all follow it.
+  Future<void> _onRomsFolderTap() async {
+    final storage = StorageService.instance;
+    final action = await showCupertinoDialog<String>(
+      context: context,
+      builder: (ctx) => CupertinoAlertDialog(
+        title: const Text('ROMs folder'),
+        content: Text(
+          storage.hasCustomRomsDir
+              ? 'Your games are read from, and imported into:\n${storage.romsDisplayPath}'
+              : 'Your games are stored in:\n${storage.romsDisplayPath}\n\n'
+                    'Choose another folder to keep them somewhere else, for example on another drive.',
+        ),
+        actions: [
+          CupertinoDialogAction(
+            onPressed: () => Navigator.pop(ctx, 'pick'),
+            child: const Text('Choose folder...'),
+          ),
+          if (storage.hasCustomRomsDir)
+            CupertinoDialogAction(
+              onPressed: () => Navigator.pop(ctx, 'reset'),
+              child: const Text('Use default folder'),
+            ),
+          CupertinoDialogAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+
+    String? path;
+    if (action == 'pick') {
+      path = await FilePicker.platform.getDirectoryPath(
+        dialogTitle: 'Choose your ROMs folder',
+      );
+      if (path == null || !mounted) return;
+    }
+
+    var move = false;
+    if (await _folderHasFiles(storage.romsDir)) {
+      if (!mounted) return;
+      final choice = await showCupertinoDialog<String>(
+        context: context,
+        builder: (ctx) => CupertinoAlertDialog(
+          title: const Text('Move your games?'),
+          content: const Text(
+            'Move the games from the current folder into the new one, or leave them where they are. '
+            'Games left behind will not show in the library.',
+          ),
+          actions: [
+            CupertinoDialogAction(
+              onPressed: () => Navigator.pop(ctx, 'move'),
+              child: const Text('Move games'),
+            ),
+            CupertinoDialogAction(
+              onPressed: () => Navigator.pop(ctx, 'keep'),
+              child: const Text('Leave them'),
+            ),
+            CupertinoDialogAction(
+              isDestructiveAction: true,
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+          ],
+        ),
+      );
+      if (choice == null || !mounted) return;
+      move = choice == 'move';
+    }
+
+    final err = await storage.setCustomRomsDir(path, moveExisting: move);
+    if (!mounted) return;
+    setState(() {});
+    _snack(
+      err ??
+          (move
+              ? 'Moving your games in the background...'
+              : 'ROMs folder updated'),
+    );
+  }
+
   Future<void> _confirmResetAllCores(Iterable<String> coreKeys) async {
     final ok = await showCupertinoDialog<bool>(
       context: context,
@@ -966,15 +1067,61 @@ class _CoreListScreenState extends State<CoreListScreen> {
                 title: 'General',
                 children: [
                   SettingsRow(
-                    icon: CupertinoIcons.slider_horizontal_3,
-                    color: const Color(0xFF007AFF),
-                    title: 'Display & Controls',
-                    subtitle: 'Video filter, touch buttons, gamepad, saves',
+                    icon: CupertinoIcons.paintbrush_fill,
+                    color: const Color(0xFFFF2D55),
+                    title: 'Appearance',
+                    subtitle: 'Theme and style',
                     value: _themeLabel(ThemeService.instance.mode),
                     onTap: () => Navigator.push(
                       context,
                       CupertinoPageRoute(
-                        builder: (_) => const GeneralSettingsScreen(),
+                        builder: (_) => const GeneralSettingsScreen(
+                          page: SettingsPage.appearance,
+                        ),
+                      ),
+                    ),
+                  ),
+                  SettingsRow(
+                    icon: CupertinoIcons.speaker_2_fill,
+                    color: const Color(0xFF5856D6),
+                    title: 'Video & Audio',
+                    subtitle: 'Video filter, picture size, sound',
+                    onTap: () => Navigator.push(
+                      context,
+                      CupertinoPageRoute(
+                        builder: (_) => const GeneralSettingsScreen(
+                          page: SettingsPage.video,
+                        ),
+                      ),
+                    ),
+                  ),
+                  SettingsRow(
+                    icon: CupertinoIcons.game_controller_solid,
+                    color: const Color(0xFF007AFF),
+                    title: 'Controls',
+                    subtitle: isDesktopPlatform
+                        ? 'Gamepad, keyboard, hotkeys'
+                        : 'Touch buttons, gamepad, hotkeys',
+                    onTap: () => Navigator.push(
+                      context,
+                      CupertinoPageRoute(
+                        builder: (_) => const GeneralSettingsScreen(
+                          page: SettingsPage.controls,
+                        ),
+                      ),
+                    ),
+                  ),
+                  SettingsRow(
+                    icon: CupertinoIcons.tray_arrow_down_fill,
+                    color: const Color(0xFF34C759),
+                    title: 'Play & Saves',
+                    subtitle: 'Auto-save, resume, pausing, fast-forward',
+                    onTap: () => Navigator.push(
+                      context,
+                      CupertinoPageRoute(
+                        builder: (_) => const GeneralSettingsScreen(
+                          page: SettingsPage.play,
+                        ),
                       ),
                     ),
                   ),
@@ -996,6 +1143,16 @@ class _CoreListScreenState extends State<CoreListScreen> {
                     chevron: false,
                     onTap: _onStorageFolderTap,
                   ),
+                  if (StorageService.supportsCustomRomsDir)
+                    SettingsRow(
+                      icon: CupertinoIcons.folder_fill,
+                      color: c.accent,
+                      title: 'ROMs folder',
+                      subtitle: storage.customRomsUnavailable != null
+                          ? '${storage.customRomsUnavailable} was not found - using the default folder'
+                          : storage.romsDisplayPath,
+                      onTap: _onRomsFolderTap,
+                    ),
                   SettingsRow(
                     icon: CupertinoIcons.cube_box_fill,
                     color: _biosNeedFiles > 0 ? kSettingsWarn : kSettingsOk,

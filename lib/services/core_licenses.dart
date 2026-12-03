@@ -13,9 +13,9 @@ import 'package:flutter/services.dart';
 ///       GPL-2.0.txt   https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
 ///       GPL-3.0.txt   https://www.gnu.org/licenses/gpl-3.0.txt
 ///       MPL-2.0.txt   https://www.mozilla.org/media/MPL/2.0/index.txt
-///       Apache-2.0.txt   https://www.apache.org/licenses/LICENSE-2.0.txt  (for Oboe)
+///       Apache-2.0.txt   https://www.apache.org/licenses/LICENSE-2.0.txt  (for Oboe and MoltenVK)
 ///       MIT-libretro.txt   the MIT header text from libretro-common's libretro.h
-///     and a copy of tonEMU's own license as TONEMU.txt (optional but recommended).
+///     and the app's own license texts as TONEMU.txt and XEMU.txt (optional but recommended).
 ///  2. In pubspec.yaml, under flutter: assets:   - assets/licenses/
 ///  3. Call registerCoreLicenses() once in main(), before runApp().
 ///
@@ -45,6 +45,7 @@ class _Entry {
 // Mupen64Plus-Next is listed as GPL-2.0-or-later there, but its repository states GPL-3.0).
 const List<_Entry> _entries = [
   _Entry('TONEMU.txt', ['tonEMU']),
+  _Entry('XEMU.txt', ['xemu']),
   _Entry('GPL-3.0.txt', [
     'LibretroDroid (GPL-3.0)',
     'RetroArch (GPL-3.0)',
@@ -66,5 +67,5 @@ const List<_Entry> _entries = [
   ]),
   _Entry('MPL-2.0.txt', ['mGBA (MPL-2.0)']),
   _Entry('MIT-libretro.txt', ['libretro API (MIT)', 'libretro-common (MIT)']),
-  _Entry('Apache-2.0.txt', ['Oboe (Apache-2.0)']),
+  _Entry('Apache-2.0.txt', ['Oboe (Apache-2.0)', 'MoltenVK (Apache-2.0)']),
 ];

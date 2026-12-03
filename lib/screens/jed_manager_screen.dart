@@ -1,5 +1,6 @@
 // lib/screens/jed_manager_screen.dart
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:ui' show FontFeature;
 
 import 'package:cupertino_ui/cupertino_ui.dart';
@@ -41,7 +42,8 @@ class _JedManagerScreenState extends State<JedManagerScreen> {
   String? _importNote;
   Timer? _poll;
   _Eta? _etaCalc;
-  Duration? _eta; // time left for the old-folder import (null while still estimating)
+  Duration?
+  _eta; // time left for the old-folder import (null while still estimating)
 
   // Save backups
   final _bk = SaveBackupService.instance;
@@ -195,7 +197,9 @@ class _JedManagerScreenState extends State<JedManagerScreen> {
 
   Future<void> _openBackup(BackupInfo b) async {
     HapticFeedback.selectionClick();
-    final names = [for (final g in _snap?.games ?? const <ManagedGame>[]) g.name];
+    final names = [
+      for (final g in _snap?.games ?? const <ManagedGame>[]) g.name,
+    ];
     await showCupertinoModalPopup<void>(
       context: context,
       builder: (_) =>
@@ -768,7 +772,9 @@ class _JedManagerScreenState extends State<JedManagerScreen> {
       return Padding(
         padding: const EdgeInsets.fromLTRB(32, 40, 32, 8),
         child: Text(
-          'No games yet. Add ROMs from the Library, or import your old tonEMU folder above.',
+          Platform.isAndroid
+              ? 'No games yet. Add ROMs from the Library, or import your old tonEMU folder above.'
+              : 'No games yet. Add ROMs from the Library.',
           textAlign: TextAlign.center,
           style: TextStyle(
             fontSize: 13.5,
@@ -912,7 +918,8 @@ class _JedManagerScreenState extends State<JedManagerScreen> {
                         padding: const EdgeInsets.only(bottom: 36),
                         children: [
                           _summary(c, s),
-                          _importCard(c),
+                          if (Platform.isAndroid)
+                            _importCard(c), // old-Android-folder import
                           _backupGroup(c, s),
                           Padding(
                             padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
@@ -1583,9 +1590,10 @@ class _BackupSheetState extends State<_BackupSheet> {
     final groups = _groups();
     final owners = groups.keys.whereType<String>().toList()
       ..sort(
-        (x, y) => ConsoleSystem.cleanTitle(
-          x,
-        ).toLowerCase().compareTo(ConsoleSystem.cleanTitle(y).toLowerCase()),
+        (x, y) =>
+            ConsoleSystem.cleanTitle(x)
+                .toLowerCase()
+                .compareTo(ConsoleSystem.cleanTitle(y).toLowerCase()),
       );
     final other = groups[null];
 
@@ -1736,8 +1744,18 @@ class _BackupSheetState extends State<_BackupSheet> {
 // ═══════════════════ Progress helpers (old-folder import + backups) ═══════════════════
 
 final List<String> _monthNames = const [
-  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
 ];
 
 /// "Nov 26, 2026 · 3:45 PM"
@@ -1934,7 +1952,13 @@ class _Countdown extends StatelessWidget {
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           mainAxisSize: MainAxisSize.min,
-          children: [seg(h, 'hr'), colon(), seg(m, 'min'), colon(), seg(s, 'sec')],
+          children: [
+            seg(h, 'hr'),
+            colon(),
+            seg(m, 'min'),
+            colon(),
+            seg(s, 'sec'),
+          ],
         ),
       ],
     );
