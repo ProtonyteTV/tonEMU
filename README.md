@@ -12,7 +12,7 @@
 
 NES · Super Nintendo · Nintendo 64 · Game Boy · Game Boy Color · Game Boy Advance · Nintendo DS · Nintendo 3DS · PlayStation · PSP · Sega Master System · Game Gear · Genesis / Mega Drive · Saturn · Pokémon Mini · WonderSwan / Color
 
-**Android:** APK officially released on **November 28, 2026** · **Windows 10 / 11** and **iOS (iPhone)** arrive with **v27.1** · **iPad: Not Tested** · **macOS and Linux:** planned.
+**Android:** APK officially released on **November 28, 2026** · **Windows 10 / 11** and **iOS (iPhone)** arrived with **v27.1** · **v27.2** updates all three platforms · **iPad: Not Tested** · **macOS and Linux:** planned.
 
 **Free and open source · GPL-3.0-or-later**
 
@@ -26,17 +26,45 @@ NES · Super Nintendo · Nintendo 64 · Game Boy · Game Boy Color · Game Boy A
 
 tonEMU is an all-in-one emulator app that puts your retro and handheld game collection in a single, clean library. It uses proven [Libretro](https://www.libretro.com/) cores under the hood and wraps them in a polished touch-first interface with per-core settings, save states, cheats, box art, save backups and **jedTimeMachine**, a rolling rewind history for every play session. On Android it also works with foldable and flip phones.
 
-> **Status:** The **initial release (v27.0)** was officially released on **November 28, 2026** for Android. **v27.1** brings tonEMU to **Windows 10 and 11 (64-bit)** and to **iOS**, with one game library, one set of controls and one save system on every platform. **iPad has not been tested.** Ports for macOS and Linux are planned. See the [Roadmap](#roadmap).
+> **Status:** The **initial release (v27.0)** was officially released on **November 28, 2026** for Android. **v27.1** brought tonEMU to **Windows 10 and 11 (64-bit)** and to **iOS**, with one game library, one set of controls and one save system on every platform. **v27.2** is the latest update for all three. **iPad has not been tested.** Ports for macOS and Linux are planned. See the [Roadmap](#roadmap).
 
 ### Platform support
 
 | Platform | Status |
 |---|---|
-| Android | Released (v27.0), updated in v27.1 |
-| Windows 10 / 11 (64-bit) | v27.1 |
-| iOS: iPhone | v27.1 |
+| Android | Released (v27.0), updated in v27.1 and v27.2 |
+| Windows 10 / 11 (64-bit) | v27.1, updated in v27.2 |
+| iOS: iPhone | v27.1, updated in v27.2 |
 | iOS: iPad | **Not Tested** |
 | macOS · Linux | Planned |
+
+## What's new in v27.2
+
+**All platforms**
+- **Fast-forward button shows the speed**: while fast forward is on, the button shows the current speed (2x, 3x or 4x). The speed you pick in the Playback menu is remembered for the rest of that game, and on Android and iOS turning fast forward on or off gives a light haptic tap.
+- **Keep the screen on while playing**: the screen no longer dims or locks in the middle of a game. On by default; switch it off in **Settings → Play & Saves**.
+
+**Android**
+- **App icon fixed**: the real tonEMU icon now shows everywhere (home screen, round icons and Android 13 themed icons) instead of a white icon.
+- **Edge-gesture guard**: while a game runs, swiping in from the left or right edge no longer triggers Android's back gesture, so your thumb on the D-pad or shoulder buttons cannot close the game by accident.
+- **Press Back twice to exit** on the library page, so a stray swipe cannot close the app (can be turned off in **Settings → Play & Saves**).
+- **Camera notch and performance**: in landscape the game can use the area around the camera notch, and phones that support it run games in sustained performance mode.
+- **Safer saves**: a save state that fails can no longer replace a working one with an empty file.
+- **Smoother imports**: importing a big folder or a BIOS zip no longer makes save states and screenshots wait, and choosing the old tonEMU folder no longer leaves the app waiting if you leave while the picker is open.
+- **More fixes**: free-form screens use less battery while paused, the right core is picked when two core files have similar names, in-app updates open the system installer more reliably, and half-copied files such as `.PART` are hidden in the Files app.
+
+**iOS**
+- **Fast forward on Vulkan**: fast forward now works properly with the Vulkan renderer (Nintendo 3DS, and PlayStation / PSP when set to Vulkan). The picture no longer freezes or stutters.
+- **Sound during fast forward**: the audio plays faster, with a higher pitch, in time with the game, and returns to normal when you let go.
+- **Continue where you left off after a renderer change**: switching the renderer (Software, OpenGL ES or Vulkan), or a game falling back to a safer renderer, no longer makes tonEMU refuse your auto-save or save states. Saves from v27.1 still load with the renderer they were made with.
+- **iPad keyboard**: press Cmd+F on the library page to jump to the search box.
+
+**Windows**
+- **Vulkan renderer**: Vulkan is now available for PlayStation, PSP and Nintendo 3DS (**Settings → Renderer**, then restart the game). If Vulkan cannot start on your PC, the game starts on OpenGL instead, and the game shows which renderer it really started with.
+- **Sound during fast forward** is kept, and the **screen no longer turns off** or starts the screen saver while you play with a gamepad.
+- **Continue where you left off now works**: the save state size was never reported, so resuming from the auto-save never happened and jedTimeMachine never took a snapshot.
+- **Stability**: fixed wrong colours in some games that started right after another game, a core that crashes or shuts itself down now closes the game cleanly, and a small leak when saving screenshots is fixed.
+- **Mouse pointer** hides over the game after 3 seconds and comes back when you move the mouse (can be turned off in **Settings → Play & Saves**), and **Ctrl+F** on the library page jumps to the search box.
 
 ## What's new in v27.1
 
@@ -61,6 +89,7 @@ Made a mistake and your last save was twenty minutes ago? jedTimeMachine has you
 ### Library
 - **Sixteen systems, one app**: Nintendo, Sony, Sega, Bandai and Pokémon Mini, detected automatically from the file extension
 - **Game library**: import ROMs, search, favorite, and filter by system group. Four sort modes: recently played, A to Z, most played and recently added
+- **Search shortcut**: press **Ctrl+F** (Cmd+F with an iPad keyboard) on the library page to jump to the search box
 - **Grid or list view**: switch between a cover grid and a compact list with one tap, and tonEMU remembers your choice
 - **Shelves**: your last played game gets a large **Continue Playing** card with its cover art, play time and a one-tap Resume button. Below it, optional shelves for recent games, **Favorites**, **Most Played** and **New Additions**. Every shelf can be switched off in Settings
 - **Library stats and Surprise Me**: see your game count and total play time at a glance, or let the random-game button pick what to play next
@@ -103,21 +132,23 @@ Made a mistake and your last save was twenty minutes ago? jedTimeMachine has you
 - **A pad for every system**: the on-screen controls match each console, including the N64 with its analog stick, Z trigger and C-button stick, the 6-button Genesis pad, the 2-button Master System and Game Gear pads, the Saturn pad, the Pokémon Mini (with its Shake and Power buttons) and the WonderSwan (with its Rotate button for vertical games)
 - **PlayStation DualShock**: PS1 games get an analog (DualShock) controller on both ports. Physical gamepads drive both sticks, L2/R2 and L3/R3. The on-screen PS1 pad adds a second stick, and a quick tap on either stick presses L3 / R3. Digital-only games keep playing normally
 - **Physical controller support**: Bluetooth and USB gamepads on Android (up to **four controllers**), Xbox-style XInput controllers on Windows (up to **four players**) and Xbox, PlayStation or MFi controllers on iOS (up to **two players**). Touch controls can hide automatically when a gamepad connects; A/B and X/Y swap, stick deadzone, and the controller's Home/Guide button opens the menu
-- **Keyboard and mouse on Windows**: remap every key in Settings. On DS and 3DS games the left mouse button works as the touch screen
+- **Keyboard and mouse on Windows**: remap every key in Settings. On DS and 3DS games the left mouse button works as the touch screen, and the mouse pointer hides over the game after a few idle seconds (optional)
 - **Combo hotkeys** (player 1's controller): with Select held, Start opens the menu, R1 quick saves, L1 quick loads, X switches save slot, R3 takes a screenshot, L3 mutes and Y toggles fast-forward. A plain Select press still works as Select
 - **Auto-pause**: the game can pause and open the menu if the controller or headphones drop out, or when you leave the app. Press A or B on a gamepad (or tap) to continue
+- **Android edge-gesture guard**: swiping in from the screen edges during a game no longer triggers Android's back gesture, so D-pad and shoulder buttons near the edge cannot quit the app
 
 ### Playing
 - **jedTimeMachine**: rewind to any recent moment of your session from the in-game menu (see [above](#flagship-feature-jedtimemachine))
-- **Save states**: **60 slots** with thumbnails and a next-empty-slot shortcut, plus a separate auto-save slot and undo for an accidental load. Optional auto-save on quit, periodic auto-save while you play, and an automatic save when the battery runs low
+- **Save states**: **60 slots** with thumbnails and a next-empty-slot shortcut, plus a separate auto-save slot and undo for an accidental load. Optional auto-save on quit, periodic auto-save while you play, and an automatic save when the battery runs low. A save state that fails never replaces a working one
 - **Smart resume**: by default a game with an auto-save jumps straight back in and offers a short-lived Start over button. You can switch to the old Continue / New game prompt, or always start fresh
 - **Battery saves** (in-game saves) written automatically and safely, so a crash or a full disk never destroys your previous save. A rolling `.bak` copy of the previous battery save is kept so a bad save can be rolled back
 - **Cheats**: add and manage cheats per game, with a built-in cheat browser for every system. The cheat manager and browser follow your chosen theme (Classic or Dot, Light or Dark), and the manager stays compact in landscape so the list keeps its room. Cheat files come from the libretro cheat database the first time a game needs them (internet required) and are cached afterwards. Not every core supports cheats, so tonEMU warns you where a core may ignore them
 - **Break reminder** (optional): a gentle note after **30 minutes, 1 hour or 1.5 hours** of play in one session. It only counts time the game is actually running, shows once per interval and never interrupts the game. Off by default, in **Settings → Display & Controls → Saves**
 - **Session timer**: the in-game menu shows how long you have been playing this session
-- **Fast-forward**, **mute**, **reset** and **screenshots** in the in-game quick menu. Screenshots can be exported to your gallery on Android (off by default) or saved straight to Photos on iOS
+- **Fast-forward**, **mute**, **reset** and **screenshots** in the in-game quick menu. The fast-forward button shows the current speed (2x, 3x or 4x) and remembers the speed you pick in the Playback menu, and the game keeps its sound (played faster, with a higher pitch) while it is on. Screenshots can be exported to your gallery on Android (off by default) or saved straight to Photos on iOS
+- **Keep screen on**: the screen stays on while a game runs on every platform (can be turned off in **Settings → Play & Saves**)
 - **Per-core settings**: one-tap *Performance / Balanced / Quality* presets (tonEMU suggests the one that suits your device), with options grouped into Video, Performance, Audio, Input and System
-- **Safe by design**: options that a core only reads at startup are never changed on a running game, values known to crash on phones are blocked, and if a launch fails, that core's settings are reset on the next start so the game can open again. On Windows, if a core crashes, tonEMU stops the game safely instead of closing the whole app
+- **Safe by design**: options that a core only reads at startup are never changed on a running game, values known to crash on phones are blocked, and if a launch fails, that core's settings are reset on the next start so the game can open again. On Windows, if a core crashes or shuts itself down, tonEMU stops the game safely instead of closing the whole app
 - **Region**: detected automatically from each game, so PAL and Japanese games run at the correct speed. Region can't be changed on most cores
 - **Video filters** (None, Sharp, CRT, LCD, plus smooth pixel-art upscalers where available), low-latency audio option, and adjustable portrait picture size
 - **Correct in-game clock**: games with a real-time clock (Pokémon, Animal Crossing and others) follow your device's time zone
@@ -228,7 +259,7 @@ The full text is in **Settings → About → Privacy Policy**.
 | | Requirement |
 |---|---|
 | **OS** | Windows 10 or 11 (64-bit) |
-| **Graphics** | A graphics card with OpenGL support (used by Nintendo 64, PSP, Nintendo 3DS and PlayStation) |
+| **Graphics** | A graphics card with OpenGL support (used by Nintendo 64, PSP, Nintendo 3DS and PlayStation). PlayStation, PSP and Nintendo 3DS can also use Vulkan (Settings → Renderer) |
 | **Input** | Keyboard, or Xbox-style XInput controllers (up to four players) |
 
 #### iOS
@@ -271,8 +302,8 @@ Notes:
 ### Known limitations
 
 - **Android:** Android 8.0+, arm64 and OpenGL ES 3.0 required. 3DS needs a flagship phone with 6 GB of RAM or more.
-- **Windows:** cores that need a Vulkan or Direct3D renderer are not supported yet, and the app does not install updates itself.
-- **iOS:** Requires iOS 15.0+ and at least 3 GB RAM (tested on iPhone 11). JIT support is coming soon, so Nintendo 3DS, PSP and PlayStation run on interpreters for now and are slower. **iPad has not been tested.** (If building from source, MoltenVK is not bundled and must be built and imported separately.)
+- **Windows:** cores that need a Direct3D renderer are not supported yet (Vulkan is available for PlayStation, PSP and Nintendo 3DS, and the other systems use OpenGL or software), there are no on-screen touch controls, and the app does not install updates itself.
+- **iOS:** Requires iOS 15.0+ and at least 3 GB RAM (tested on iPhone 11). JIT support is coming soon, so Nintendo 3DS, PSP and PlayStation run on interpreters for now and are slower. Fast-forward sound is higher in pitch because it is played faster. **iPad has not been tested.** (If building from source, MoltenVK is not bundled and must be built and imported separately.)
 - **All platforms:** Saturn is experimental, Sega CD isn't supported yet, and there is no camera or microphone input on DS / 3DS yet.
 
 ## BIOS & system files
@@ -322,6 +353,7 @@ The controller's Home / Guide button always opens the menu.
 - [x] Android APK release (November 28, 2026)
 - [x] Windows 10 / 11 (v27.1)
 - [x] iOS: iPhone (v27.1)
+- [x] Vulkan renderer on Windows (v27.2)
 - [ ] iOS: iPad testing (**Not Tested** yet)
 - [ ] macOS
 - [ ] Linux
@@ -373,7 +405,7 @@ tonEMU is built on free and open-source software. Every emulator core and librar
 | [file_picker](https://pub.dev/packages/file_picker) | Choosing games, BIOS files and folders | MIT |
 | [material_ui & cupertino_ui](https://pub.dev/packages/material_ui) | Material and iOS-style interface components | BSD-3-Clause |
 | [cupertino_icons](https://pub.dev/packages/cupertino_icons) | iOS-style icons | MIT |
-| [wakelock_plus](https://pub.dev/packages/wakelock_plus) | Keeping the screen on during imports | BSD-3-Clause |
+| [wakelock_plus](https://pub.dev/packages/wakelock_plus) | Keeping the screen on during imports and while playing | BSD-3-Clause |
 | [Doto](https://fonts.google.com/specimen/Doto) | Dot-matrix headings (Dot theme) | SIL Open Font License 1.1 |
 | [Space Grotesk](https://fonts.google.com/specimen/Space+Grotesk) | Main interface font | SIL Open Font License 1.1 |
 | [Space Mono](https://fonts.google.com/specimen/Space+Mono) | Label font (Dot theme) | SIL Open Font License 1.1 |
