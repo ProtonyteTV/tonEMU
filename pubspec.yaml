@@ -2,7 +2,7 @@ name: xemu
 description: "tonEMU multi-system emulator."
 publish_to: 'none'
 
-version: 27.1.0+120326
+version: 27.2+120426
 
 environment:
   sdk: ^3.14.0

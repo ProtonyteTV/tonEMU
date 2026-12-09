@@ -543,6 +543,7 @@ struct LHost {
   int16_t *ring; atomic_uint rd, wr; double apos;
   /* audio thread only: smoothed rate correction, underrun/prime state, last output for fades */
   double rate_adj; int primed; float last_l, last_r, gain;
+  double spd;                     /* audio thread only: smoothed fast-forward factor (>= 1) */
 
   /* perf: written by the run thread, read by lh_perf */
   atomic_int perf_run_us, perf_fps100;
@@ -773,12 +774,11 @@ static bool cb_env(unsigned cmd, void *data) {
     case ENV_GET_JIT_CAPABLE: *(bool *)data = (h->jit_override >= 0 ? h->jit_override != 0 : lh_jit_available() != 0); return true;
     case ENV_GET_AUDIO_VIDEO_ENABLE: {
       /* Tells a core it may skip work nobody will see or hear. Fast-forward runs several retro_run per slot and
-         shows only the last one: the others need no picture, and none of them needs sound. Video is only
+         shows only the last one: the others need no picture. Sound is kept and played faster. Video is only
          dropped for software-picture cores; GPU cores (OpenGL ES / Vulkan) must keep their queues in step. */
       int mask = 0;
-      int ff = atomic_load(&h->speed) > 1;
       if (h->present || h->hw_req || h->vk_req) mask |= 1;
-      if (!ff && !atomic_load(&h->muted)) mask |= 2; else mask |= 8;
+      if (!atomic_load(&h->muted)) mask |= 2; else mask |= 8;   /* fast-forward keeps its sound (played faster) */
       *(int *)data = mask; return true;
     }
     case ENV_GET_FASTFORWARDING: *(bool *)data = atomic_load(&h->speed) > 1; return true;
@@ -942,7 +942,7 @@ static void cb_video(const void *data, unsigned w, unsigned hgt, size_t pitch) {
 static size_t cb_audio_batch(const int16_t *data, size_t frames) {
   LHost *h = G;
   if (!h || !h->ring) return frames;
-  if (atomic_load(&h->muted) || atomic_load(&h->speed) > 1) return frames;   /* no audio while fast-forwarding */
+  if (atomic_load(&h->muted)) return frames;
   unsigned wr = atomic_load(&h->wr), rd = atomic_load(&h->rd);
   size_t space = RING_FRAMES - (wr - rd);
   size_t n = frames < space ? frames : space;
@@ -1298,31 +1298,39 @@ static uint64_t fnv1a(uint64_t x, const char *s) {
   return x;
 }
 
-static int state_key_matters(const char *k) {
+/* Options that change the EMULATED MACHINE (CPU model, JIT, region, audio core...). The renderer is NOT one of them:
+   Azahar, SwanStation and PPSSPP states are the same bytes with Software, OpenGL ES or Vulkan, and the picture
+   settings (graphics api, GPU renderer, backend, internal resolution) are rebuilt from the loaded state. Keeping them
+   in the tag made "Continue where you left off" fail every time the renderer was switched, and after the automatic
+   Vulkan -> Software fallback start. `legacy` = the old list that still contained them, so states written by
+   earlier builds keep loading under the renderer they were saved with. */
+static int state_key_matters(const char *k, int legacy) {
   static const char *needles[] = { "is_new_3ds", "use_cpu_jit", "use_shader_jit", "cpu_core", "fast_memory",
-                                   "graphics_api", "gpu_renderer", "execution_mode", "resolution_factor",
-                                   "audio_emulation", "region", "backend", "fastinterp", NULL };
+                                   "execution_mode", "audio_emulation", "region", "fastinterp", NULL };
+  static const char *renderer_needles[] = { "graphics_api", "gpu_renderer", "resolution_factor", "backend", NULL };
   char low[128]; size_t i = 0;
   for (; k[i] && i < sizeof low - 1; i++) low[i] = (char)((k[i] >= 'A' && k[i] <= 'Z') ? k[i] + 32 : k[i]);
   low[i] = 0;
   for (int n = 0; needles[n]; n++) if (strstr(low, needles[n])) return 1;
+  if (legacy) for (int n = 0; renderer_needles[n]; n++) if (strstr(low, renderer_needles[n])) return 1;
   return 0;
 }
 
 /* Order independent, so the order the options were set in does not matter. */
-static uint64_t state_tag(LHost *h) {
+static uint64_t state_tag_ex(LHost *h, int legacy) {
   const char *base = h->core_path ? strrchr(h->core_path, '/') : NULL;
   base = base ? base + 1 : (h->core_path ? h->core_path : "");
   uint64_t tag = fnv1a(1469598103934665603ull, base);
   uint64_t sum = 0;
   for (int i = 0; i < h->novr; i++) {
-    if (!h->ovr[i].key || !h->ovr[i].val || !state_key_matters(h->ovr[i].key)) continue;
+    if (!h->ovr[i].key || !h->ovr[i].val || !state_key_matters(h->ovr[i].key, legacy)) continue;
     uint64_t e = fnv1a(fnv1a(1469598103934665603ull, h->ovr[i].key), "=");
     e = fnv1a(e, h->ovr[i].val);
     sum += e;
   }
   return tag ^ sum;
 }
+static uint64_t state_tag(LHost *h) { return state_tag_ex(h, 0); }
 
 size_t lh_state_size(LHost *h) {
   if (!h || !h->loaded || !h->r_ser_size) return 0;
@@ -1378,13 +1386,16 @@ int lh_load_state(LHost *h, const char *path) {
   }
   pthread_mutex_lock(&h->core_lock);
   int ok = 0;
-  if (tag == state_tag(h)) {                    /* same core + same machine configuration */
+  /* Same core + same machine configuration, whatever the renderer. The second tag is the old format (renderer
+     options included): a state written by an earlier build still loads under the renderer it was saved with. */
+  int match = (tag == state_tag(h)) || (tag == state_tag_ex(h, 1));
+  if (match) {
     gl_enter(h);
     ok = h->r_unser(buf + 24, (size_t)size);
     gl_leave(h);
   }
   else fprintf(stderr, "[tonEMU] load state: saved with other core options (tag mismatch)\n");
-  if (!ok && tag == state_tag(h)) fprintf(stderr, "[tonEMU] load state: core refused retro_unserialize\n");
+  if (!ok && match) fprintf(stderr, "[tonEMU] load state: core refused retro_unserialize\n");
   pthread_mutex_unlock(&h->core_lock);
   free(buf);
   return ok;
@@ -1444,7 +1455,13 @@ void lh_pointer(LHost *h, int pressed, float x, float y) {
 
 void lh_audio_render(LHost *h, float *out, int frames, double outRate) {
   if (!h || !h->ring || outRate < 8000) { memset(out, 0, sizeof(float) * 2 * (size_t)frames); return; }
-  const double target = h->sample_rate * 0.08;          /* ~80 ms of buffered audio */
+  /* Fast-forward: every retro_run feeds the ring, so it fills `speed` times faster. Consume it that much faster too
+     (pitch goes up, the way RetroArch does it). The factor glides, so a speed change does not click. */
+  int sp = atomic_load(&h->speed); if (sp < 1) sp = 1; if (sp > 8) sp = 8;
+  if (h->spd < 1.0) h->spd = 1.0;
+  h->spd += ((double)sp - h->spd) * 0.15;
+  if (sp == 1 && h->spd < 1.01) h->spd = 1.0;
+  const double target = h->sample_rate * 0.08 * (h->spd > 4.0 ? 4.0 : h->spd);   /* ~80 ms of buffered audio, in source frames */
   unsigned rd = atomic_load(&h->rd);
   unsigned avail = atomic_load(&h->wr) - rd;
   if (h->rate_adj < 0.9) h->rate_adj = 1.0;              /* first call */
@@ -1454,7 +1471,7 @@ void lh_audio_render(LHost *h, float *out, int frames, double outRate) {
   double err = ((double)avail - target) / target;        /* >0: too full, play a bit faster */
   if (err > 1.0) err = 1.0; else if (err < -1.0) err = -1.0;
   h->rate_adj += ((1.0 + 0.004 * err) - h->rate_adj) * 0.02;
-  double ratio = (h->sample_rate / outRate) * h->rate_adj;
+  double ratio = (h->sample_rate / outRate) * h->rate_adj * h->spd;
 
   /* Far too much queued (the emulator ran ahead for a moment): drop the excess instead of lagging. */
   if (avail > (unsigned)(target * 4.0)) { rd += avail - (unsigned)(target * 1.5); avail = (unsigned)(target * 1.5); }

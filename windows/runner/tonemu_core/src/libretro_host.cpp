@@ -10,6 +10,12 @@
 #ifdef _WIN32
 #include "hw_render_win.h"
 #endif
+#if defined(_WIN32) && defined(TONEMU_VULKAN)
+#define TONEMU_HAVE_VK 1
+#include "hw_render_vk.h"
+#else
+namespace tonemu { class VkFrontend {}; }   // no Vulkan headers at build time: the unique_ptr still needs a complete type
+#endif
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -224,6 +230,14 @@ struct OnceCb {
     std::atomic<bool> fired{false};
 };
 
+// Same idea for a size query: answers 0 if the task is thrown away unrun.
+struct OnceSizeCb {
+    explicit OnceSizeCb(std::function<void(size_t)> fn) : f(std::move(fn)) {}
+    ~OnceSizeCb() { call(0); }
+    void call(size_t v) { if (!fired.exchange(true) && f) f(v); }
+    std::function<void(size_t)> f;
+    std::atomic<bool> fired{false};
+};
 
 // ONE thread owns every call into the core: retro_init, retro_load_game, retro_run, retro_unload_game,
 // retro_deinit. Cores built on libco / Windows fibers (mupen64plus-next, ...) call ConvertThreadToFiber in
@@ -292,6 +306,12 @@ struct LibretroHost::HwState {};
 #endif
 
 LibretroHost::LibretroHost() = default;
+
+void LibretroHost::ensureVk() {
+#ifdef TONEMU_HAVE_VK
+    if (!vk_) vk_ = std::make_unique<VkFrontend>();
+#endif
+}
 LibretroHost::~LibretroHost() { stop(); }
 
 LibretroHost& LibretroHost::instance() { static LibretroHost h; return h; }
@@ -376,7 +396,9 @@ bool LibretroHost::loadCore(const fs::path& dll, const Dirs& dirs, std::string* 
     // Everything below must start fresh for EVERY game. paused_ used to survive: quitting from the
     // in-game menu (which pauses) left it true, so the next game started paused = black screen.
     speed_ = 1; muted_ = false; paused_ = false;
+    vkWanted_ = false; vkResetDone_ = false;
     frameSeq_ = 0; varsDirty_ = false; ptrDown_ = false;
+    pixFmt_ = RETRO_PIXEL_FORMAT_0RGB1555; // a core that never calls SET_PIXEL_FORMAT must not inherit the last game's
     // The audio device / Flutter raster thread may still touch these: never reset them unlocked.
     { std::lock_guard<std::mutex> l(audioMutex_); ring_.assign(48000 * 2, 0); ringRead_ = ringCount_ = 0; }
     shutdownRequested_ = false;
@@ -469,6 +491,15 @@ bool LibretroHost::loadGame(const fs::path& rom, const fs::path& sramPath, std::
         // re-read them on the first frame (SwanStation: "Renderer switch pending, please restart").
         varsDirty_ = false;
         gameLoaded_ = true;
+#ifdef TONEMU_HAVE_VK
+        if (vkWanted_) {   // the core chose Vulkan: bring the device up now so a failure can fall back to OpenGL
+            std::string vkErr;
+            if (!vk_ || !vk_->init(&vkErr)) {
+                if (err) *err = "Vulkan could not start: " + vkErr;
+                return;    // gameLoaded_ stays true: the caller's stop() unloads the game properly
+            }
+        }
+#endif
 
         retro_system_av_info av{};
         api_->get_system_av_info(&av);
@@ -542,6 +573,7 @@ void LibretroHost::stop() {
                 guarded("retro_deinit", [](void* p) { static_cast<LibretroHost*>(p)->api_->deinit(); }, this);
             }
             guarded("OpenGL teardown", [](void* p) { static_cast<LibretroHost*>(p)->hw_.reset(); }, this); // FBO, GL context, helper window; after the core is done with GL
+            guarded("Vulkan teardown", [](void* p) { auto* s = static_cast<LibretroHost*>(p); s->vk_.reset(); s->vkWanted_ = false; }, this); // core's destroy_device, then device + instance
             api_.reset();
             if (lib_) {
                 guarded("unloading the core DLL", [](void* p) { closeLib(static_cast<LibretroHost*>(p)->lib_); }, this);
@@ -577,6 +609,7 @@ void LibretroHost::stop() {
         (void)core_.release();
         (void)api_.release();
         (void)hw_.release();
+        (void)vk_.release();
         static_cast<void>(new std::vector<uint8_t>(std::move(romData_)));
         lib_ = nullptr;
         gameLoaded_ = false;
@@ -712,6 +745,14 @@ void LibretroHost::setControllerType(unsigned port, unsigned device) {
     });
 }
 
+std::string LibretroHost::rendererName() {
+#ifdef TONEMU_HAVE_VK
+    if (vk_ && vk_->ready()) return "Vulkan \xC2\xB7 " + vk_->deviceName();   // UTF-8 middle dot
+#endif
+    if (hw_) return "OpenGL";
+    return "Software";
+}
+
 bool LibretroHost::hasFrame() { std::lock_guard<std::mutex> l(frameMutex_); return frameW_ > 0; }
 double LibretroHost::frameAspect() {
     std::lock_guard<std::mutex> l(frameMutex_);
@@ -820,6 +861,15 @@ void LibretroHost::saveStateAsync(const fs::path& file, std::function<void(bool)
     });
 }
 
+void LibretroHost::stateSizeAsync(std::function<void(size_t)> done) {
+    auto once = std::make_shared<OnceSizeCb>(std::move(done));
+    if (!running_) { once->call(0); return; }
+    const uint64_t epoch = epoch_;
+    post([this, once, epoch] {
+        once->call((api_ && gameLoaded_ && epoch_ == epoch) ? api_->serialize_size() : 0);
+    });
+}
+
 void LibretroHost::loadStateAsync(const fs::path& file, std::function<void(bool)> done) {
     auto once = std::make_shared<OnceCb>(std::move(done));
     if (!running_) { once->call(false); return; }
@@ -887,7 +937,12 @@ void LibretroHost::onVideo(const void* data, unsigned w, unsigned h, size_t pitc
     if (hwFrame) {
         // The picture handed back may be the previous frame (asynchronous readback): use ITS size.
         unsigned ow = w, oh = h;
-        bool got = hw_ && hw_->ctx.readback(w, h, hw_->cb.bottom_left_origin, out, &ow, &oh);
+        bool got = false;
+#ifdef TONEMU_HAVE_VK
+        if (vkWanted_ && vk_) got = vk_->readback(w, h, out, &ow, &oh);
+        else
+#endif
+        got = hw_ && hw_->ctx.readback(w, h, hw_->cb.bottom_left_origin, out, &ow, &oh);
         {
             static int seen = 0;
             if (seen < 5 || seen % 600 == 0) {
@@ -972,7 +1027,6 @@ bool LibretroHost::copyFrame(std::vector<uint8_t>& rgba, int& w, int& h) {
 size_t LibretroHost::audioBatchCb(const int16_t* data, size_t frames) {
     if (onAbandonedThread()) return frames;
     auto& s = instance();
-    if (s.speed_ > 1) return frames; // fast-forward: no audio
     std::lock_guard<std::mutex> l(s.audioMutex_);
     size_t cap = s.ring_.size(), n = frames * 2;
     if (cap == 0) return frames;
@@ -994,19 +1048,36 @@ size_t LibretroHost::popAudio(int16_t* out, size_t frames) {
     if (muted_) { ringRead_ = ringCount_ = 0; std::fill(out, out + frames * 2, 0); return 0; }
     size_t cap = ring_.size(), want = frames * 2, got = 0;
     if (cap == 0) { std::fill(out, out + want, 0); return 0; }
+    // Fast forward: the core makes `k` times more audio per second. It is played k times faster (higher
+    // pitch, in time with the picture): every output frame is the average of k input frames.
+    const size_t k = (size_t)std::max(1, std::min(8, speed_.load()));
     // Keep latency bounded: if the core ran ahead of the audio device, drop the oldest ~excess.
-    size_t maxSamples = (size_t)(sampleRate_.load() * 0.15) * 2;
-    if (maxSamples < want * 2) maxSamples = want * 2;
-    if (ringCount_ > maxSamples) { size_t drop = ringCount_ - maxSamples; ringRead_ = (ringRead_ + drop) % cap; ringCount_ -= drop; }
-    got = std::min(want, ringCount_);
-    {
+    size_t maxSamples = (size_t)(sampleRate_.load() * 0.15) * 2 * k;
+    if (maxSamples < want * 2 * k) maxSamples = want * 2 * k;
+    if (maxSamples > cap) maxSamples = cap;
+    if (ringCount_ > maxSamples) { size_t drop = ringCount_ - maxSamples; ringRead_ = (ringRead_ + (drop & ~(size_t)1)) % cap; ringCount_ -= drop & ~(size_t)1; }
+    if (k == 1) {
+        got = std::min(want, ringCount_);
         const size_t first = std::min(got, cap - ringRead_);
         std::memcpy(out, &ring_[ringRead_], first * sizeof(int16_t));
         if (got > first) std::memcpy(out + first, &ring_[0], (got - first) * sizeof(int16_t));
         ringRead_ = (ringRead_ + got) % cap; ringCount_ -= got;
+        std::fill(out + got, out + want, 0);
+        return got / 2;
     }
-    std::fill(out + got, out + want, 0);
-    return got / 2;
+    const size_t outFrames = std::min(frames, (ringCount_ / 2) / k);
+    for (size_t i = 0; i < outFrames; i++) {
+        int32_t sl = 0, sr = 0;
+        for (size_t j = 0; j < k; j++) {
+            sl += ring_[ringRead_]; sr += ring_[ringRead_ + 1];
+            ringRead_ = (ringRead_ + 2) % cap;
+        }
+        out[i * 2] = (int16_t)(sl / (int32_t)k);
+        out[i * 2 + 1] = (int16_t)(sr / (int32_t)k);
+    }
+    ringCount_ -= outFrames * k * 2;
+    std::fill(out + outFrames * 2, out + want, 0);
+    return outFrames;
 }
 
 // ───────────────────────────── libretro environment ─────────────────────────────
@@ -1026,7 +1097,7 @@ bool LibretroHost::onEnv(unsigned cmd, void* data) {
     switch (cmd & 0xFFFF) {
     case RETRO_ENVIRONMENT_SET_ROTATION:            return true;
     case RETRO_ENVIRONMENT_GET_LANGUAGE:            *(unsigned*)data = RETRO_LANGUAGE_ENGLISH; return true;
-    case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:      return true; // onInput answers RETRO_DEVICE_ID_JOYPAD_MASK
+    case (RETRO_ENVIRONMENT_GET_INPUT_BITMASKS & 0xFFFF): return true; // onInput answers RETRO_DEVICE_ID_JOYPAD_MASK
     case RETRO_ENVIRONMENT_GET_OVERSCAN:            *(bool*)data = false; return true;
     case RETRO_ENVIRONMENT_GET_CAN_DUPE:            *(bool*)data = true; return true;
     case RETRO_ENVIRONMENT_SET_MESSAGE:             return true;
@@ -1081,8 +1152,49 @@ bool LibretroHost::onEnv(unsigned cmd, void* data) {
     }
     case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:      updateAv(*(const retro_system_av_info*)data); return true;
     case RETRO_ENVIRONMENT_SET_HW_RENDER:           return hwSetup((retro_hw_render_callback*)data);
+#ifdef TONEMU_HAVE_VK
+    // These ids carry the EXPERIMENTAL flag (0x10000) in libretro.h, but cmd was masked with 0xFFFF above.
+    case (RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE & 0xFFFF): {
+        auto* n = (const retro_hw_render_context_negotiation_interface*)data;
+        if (!n || n->interface_type != RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN) return false;
+        ensureVk();
+        vk_->setNegotiation((const retro_hw_render_context_negotiation_interface_vulkan*)data);
+        return true;
+    }
+#ifdef RETRO_ENVIRONMENT_GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT
+    case (RETRO_ENVIRONMENT_GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT & 0xFFFF): {
+        auto* n = (retro_hw_render_context_negotiation_interface*)data;
+        if (!n || n->interface_type != RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN) return false;
+        n->interface_version = RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN_VERSION;
+        return true;
+    }
+#endif
+    case (RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE & 0xFFFF): {
+        if (!vkWanted_ || !vk_) return false;
+        if (!vk_->ready()) { std::string e; if (!vk_->init(&e)) return false; }   // a core that asks inside load_game
+        *(const retro_hw_render_interface**)data = vk_->iface();
+        return true;
+    }
+#endif
 #ifdef RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER
-    case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: *(unsigned*)data = RETRO_HW_CONTEXT_OPENGL; return true;
+    case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: {
+        // Cores with an "automatic" graphics API (Azahar) follow this answer. When the user picked Vulkan
+        // (an option such as azahar_graphics_api / ppsspp_backend / *_gpu_renderer is "vulkan"), say Vulkan.
+        unsigned want = RETRO_HW_CONTEXT_OPENGL;
+#ifdef TONEMU_VULKAN
+        {
+            std::lock_guard<std::mutex> l(varMutex_);
+            for (const auto& kv : vars_) {
+                const std::string k = core_options::lower(kv.first);
+                if ((k.find("graphics_api") != std::string::npos || k.find("backend") != std::string::npos ||
+                     k.find("renderer") != std::string::npos) &&
+                    core_options::lower(kv.second) == "vulkan") { want = RETRO_HW_CONTEXT_VULKAN; break; }
+            }
+        }
+#endif
+        *(unsigned*)data = want;
+        return true;
+    }
 #endif
     default:                                        return false;
     }
@@ -1110,6 +1222,21 @@ retro_proc_address_t RETRO_CALLCONV LibretroHost::hwProcCb(const char* sym) {
 }
 
 bool LibretroHost::hwSetup(retro_hw_render_callback* cb) {
+#ifdef TONEMU_HAVE_VK
+    if (cb->context_type == RETRO_HW_CONTEXT_VULKAN) {
+        if (!VkFrontend::loaderAvailable()) {
+            hwError_ = "Vulkan is not available on this PC (vulkan-1.dll not found). Pick OpenGL or Software in the core's settings.";
+            dbg(("[tonEMU] " + hwError_ + "\n").c_str());
+            return false;
+        }
+        hw_.reset();
+        ensureVk();
+        vkCb_ = *cb;           // context_reset / context_destroy run later, once the device exists
+        vkWanted_ = true;
+        dbg("[tonEMU] SET_HW_RENDER: Vulkan\n");
+        return true;
+    }
+#endif
 #ifdef _WIN32
     {
         char b[300];
@@ -1153,6 +1280,18 @@ bool LibretroHost::hwSetup(retro_hw_render_callback* cb) {
 }
 
 bool LibretroHost::hwAttach() {
+#ifdef TONEMU_HAVE_VK
+    if (vkWanted_) {   // device already exists (loadGame); only the core's context_reset is left
+        if (!vk_ || !vk_->ready()) return false;
+        if (!vkResetDone_) {
+            vkResetDone_ = true;
+            if (vkCb_.context_reset &&
+                !guarded("context_reset (Vulkan)", [](void* p) { static_cast<LibretroHost*>(p)->vkCb_.context_reset(); }, this))
+                return false;
+        }
+        return true;
+    }
+#endif
 #ifdef _WIN32
     HwState* hw = hw_.get();            // local: if this thread is abandoned inside the GL driver / context_reset,
     if (!hw) return true;               // hw_ is gone by the time it wakes, but the leaked HwState stays valid
@@ -1176,6 +1315,15 @@ bool LibretroHost::hwAttach() {
 
 bool LibretroHost::hwDetach() {
     bool ok = true;
+#ifdef TONEMU_HAVE_VK
+    if (vkWanted_ && vk_) {
+        vk_->waitIdle();
+        if (vkResetDone_ && vkCb_.context_destroy)
+            ok = guarded("context_destroy (Vulkan)", [](void* p) { static_cast<LibretroHost*>(p)->vkCb_.context_destroy(); }, this);
+        vkResetDone_ = false;
+        return ok;
+    }
+#endif
 #ifdef _WIN32
     if (!hw_) return true;
     hw_->attached = false;

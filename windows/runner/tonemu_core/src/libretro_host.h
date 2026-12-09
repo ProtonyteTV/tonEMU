@@ -17,6 +17,7 @@ namespace tonemu {
 
 struct RunState;   // per-run handshake between stop() and the emulation thread (see .cpp)
 class CoreThread;  // the one thread that makes every call into the core (see .cpp)
+class VkFrontend;  // Vulkan context for cores that ask for RETRO_HW_CONTEXT_VULKAN (hw_render_vk.h)
 
 class LibretroHost {
 public:
@@ -66,6 +67,9 @@ public:
      *  thread, also when the game stops first (ok = false). */
     void saveStateAsync(const fs::path& file, std::function<void(bool)> done);
     void loadStateAsync(const fs::path& file, std::function<void(bool)> done);
+    /** Size in bytes of one save state (retro_serialize_size, asked on the emulation thread). done(0) = not
+     *  known / not running. Called exactly once, from the emulation thread or the caller's thread. */
+    void stateSizeAsync(std::function<void(size_t)> done);
 
     /** Real play time: only counts while running and not paused. */
     int64_t playTimeMs() const;
@@ -81,6 +85,8 @@ public:
     void setSpeed(int x) { speed_ = std::max(1, std::min(8, x)); }  // fast-forward multiplier (audio is dropped above 1x)
     void setMuted(bool m) { muted_ = m; }
     const std::string& coreName() const { return coreName_; }
+    /** What the running game draws with: "Vulkan · <GPU>", "OpenGL" or "Software". */
+    std::string rendererName();
     bool isPaused() const { return paused_; }
 
     struct OptionInfo { std::string key, description, value; };  // description: "Label; a|b|c"
@@ -93,6 +99,10 @@ private:
     struct Api;                                   // function pointers, defined in the .cpp
     struct HwState;                               // OpenGL context for hardware-rendering cores (Windows)
     std::unique_ptr<HwState> hw_;
+    std::unique_ptr<VkFrontend> vk_;              // Vulkan: instance / device / readback (null until a core asks)
+    retro_hw_render_callback vkCb_{};             // the core's own copy: context_reset / context_destroy
+    bool vkWanted_ = false, vkResetDone_ = false; // SET_HW_RENDER chose Vulkan / context_reset was called
+    void ensureVk();
     static uintptr_t RETRO_CALLCONV hwFboCb();
     static retro_proc_address_t RETRO_CALLCONV hwProcCb(const char* sym);
     bool hwSetup(retro_hw_render_callback* cb);   // SET_HW_RENDER: creates the context (current on the caller)

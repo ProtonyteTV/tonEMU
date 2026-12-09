@@ -67,6 +67,37 @@ if(MSVC)
   endforeach()
 endif()
 
+# Vulkan (optional). Needs <vulkan/vulkan.h> (Khronos Vulkan-Headers: put the "vulkan" folder in
+# windows/third_party/ or windows/third_party/vulkan/, or install the Vulkan SDK) and libretro_vulkan.h next to
+# libretro.h. Without them the app still builds, just without the Vulkan renderer. vulkan-1.dll is loaded at run time.
+set(TONEMU_VULKAN_INC "")
+# An unzipped "Vulkan-Headers-main" (or similar) folder dropped into third_party also works.
+file(GLOB _tonemu_vkh "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/Vulkan-Headers*/include")
+foreach(_cand
+    ${_tonemu_vkh}
+    "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libretro"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../third_party"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/vulkan"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/Vulkan-Headers/include"
+    "$ENV{VULKAN_SDK}/Include")
+  if(NOT TONEMU_VULKAN_INC AND EXISTS "${_cand}/vulkan/vulkan.h")
+    set(TONEMU_VULKAN_INC "${_cand}")
+  endif()
+endforeach()
+if(TONEMU_VULKAN_INC AND EXISTS "${TONEMU_LIBRETRO_INC}/libretro_vulkan.h")
+  message(STATUS "tonEMU: Vulkan renderer enabled (headers: ${TONEMU_VULKAN_INC})")
+else()
+  message(WARNING "tonEMU: Vulkan renderer DISABLED.\n"
+    "  vulkan/vulkan.h found:      ${TONEMU_VULKAN_INC}  (empty = NOT found; expected windows/third_party/vulkan/vulkan.h)\n"
+    "  libretro_vulkan.h expected: ${TONEMU_LIBRETRO_INC}/libretro_vulkan.h")
+  if(EXISTS "${TONEMU_LIBRETRO_INC}/libretro_vulkan.h")
+    message(STATUS "tonEMU: libretro_vulkan.h is present")
+  else()
+    message(STATUS "tonEMU: libretro_vulkan.h is MISSING from ${TONEMU_LIBRETRO_INC}")
+  endif()
+  set(TONEMU_VULKAN_INC "")
+endif()
+
 add_library(tonemu_core STATIC
   "tonemu_core/src/core_options.cpp"
   "tonemu_core/src/system_profile_writer.cpp"
@@ -85,6 +116,10 @@ target_include_directories(tonemu_core PUBLIC
   "${TONEMU_LIBRETRO_INC}")
 target_link_libraries(tonemu_core PUBLIC
   flutter flutter_wrapper_app flutter_wrapper_plugin xinput windowscodecs ole32 shell32 uuid winmm opengl32 gdi32 user32)
+if(TONEMU_VULKAN_INC)
+  target_include_directories(tonemu_core PRIVATE "${TONEMU_VULKAN_INC}")
+  target_compile_definitions(tonemu_core PRIVATE TONEMU_VULKAN VK_NO_PROTOTYPES)
+endif()
 target_link_libraries(${BINARY_NAME} PRIVATE tonemu_core)
 
 # ───────────────────────── libretro core DLLs ─────────────────────────

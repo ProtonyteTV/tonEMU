@@ -468,13 +468,22 @@ static int hook_read_frame(void *ctx, int w, int h, uint32_t *dst, size_t dst_pi
   const uint32_t d = s->cur;
   int result = 0;
   if (dst) {
-    if (s->pend[d].valid && s->pend[d].w == w && s->pend[d].h == h && wait_slot(s, d)) {
+    /* Normal play: show the previous frame (slot d), the GPU finished it while the core emulated this one.
+       Fast-forward (and the first frame after it, or after a resolution change): the frame before this one was
+       skipped (dst == NULL cleared every pending slot) or has another size, so slot d holds nothing usable.
+       Showing nothing here froze the picture for good, because with an even speed the presented frame always
+       lands in the same slot. Fall back to the frame just submitted and wait for it: one short GPU wait per
+       PRESENTED frame, which fast-forward can afford. */
+    uint32_t show = d;
+    if (!(s->pend[d].valid && s->pend[d].w == w && s->pend[d].h == h)) show = cur;
+    if (s->pend[show].valid && s->pend[show].w == w && s->pend[show].h == h && wait_slot(s, show)) {
       uint64_t t0 = now_ns();
-      convert_rows(s->maps[d], s->pend[d].kind, w, h, dst, dst_pitch);
+      convert_rows(s->maps[show], s->pend[show].kind, w, h, dst, dst_pitch);
       s->t_conv_ns += now_ns() - t0;
       result = 1;
     }
     s->pend[d].valid = 0;                      /* shown, or a resolution change made it useless */
+    s->pend[show].valid = 0;
   } else {
     for (uint32_t i = 0; i < NFRAMES; i++) s->pend[i].valid = 0;
   }

@@ -266,6 +266,23 @@ class EmulatorBridge {
     timeout: const Duration(seconds: 30),
   );
 
+  /// Which renderer the running game really uses ("Vulkan · GPU", "OpenGL", "Software"), or null when the
+  /// platform cannot tell. Never throws.
+  static Future<String?> getRenderer() async {
+    try {
+      final s = await _channel
+          .invokeMethod<String>('getRenderer')
+          .timeout(const Duration(seconds: 5));
+      return (s == null || s.isEmpty) ? null : s;
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    } on TimeoutException {
+      return null;
+    }
+  }
+
   /// Bytes one save state of the running core needs (0 = unknown: core not ready, or a platform
   /// whose native side cannot tell). Used to refuse state-based features for cores with huge states
   /// BEFORE a state is written. Never throws.

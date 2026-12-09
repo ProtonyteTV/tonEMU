@@ -33,6 +33,13 @@ bool wantsSoftware(const OptionMap& user) {
     return it != user.end() && lower(it->second) == "software";
 }
 
+bool wantsVulkan(const OptionMap& user) {
+    auto it = user.find(RENDERER_KEY);
+    return it != user.end() && lower(it->second).find("vulkan") != std::string::npos;
+}
+
+bool supportsVulkan(const std::string& core) { return isPs1(core) || has(core, "ppsspp") || is3ds(core); }
+
 bool requiresRestart(const std::string& key) {
     static const std::regex re(
         "(region|bios|firmware|language|jit|cpu_core|cpucore|cpu_mode|dynarec|drc|recompiler|"
@@ -135,7 +142,7 @@ std::vector<Variable> screenLayout(const std::string& core, const std::string& l
 }
 
 std::vector<Variable> initial(const std::string& core, const std::string& layout,
-                              const OptionMap& user, bool bootBios) {
+                              const OptionMap& user, bool bootBios, bool vulkan) {
     std::vector<Variable> out;
     if (isMelonDs(core)) out.push_back({"melonds_touch_mode", "Touch"});
     if (isSaturn(core)) out.push_back({"yabause_frameskip", "disabled"});
@@ -148,18 +155,22 @@ std::vector<Variable> initial(const std::string& core, const std::string& layout
     }
 
     if (is3ds(core)) {
-        out.push_back({"azahar_graphics_api", "OpenGL"});
-        out.push_back({"citra_graphics_api", "OpenGL"});
+        // vulkan = the user picked Vulkan and the Vulkan frontend is up; otherwise (also the fallback after a
+        // failed Vulkan start) OpenGL. Pushed after the user's options, so it always wins.
+        const char* api = vulkan ? "Vulkan" : "OpenGL";
+        out.push_back({"azahar_graphics_api", api});
+        out.push_back({"citra_graphics_api", api});
     }
     if (has(core, "ppsspp")) {
-        out.push_back({"ppsspp_backend", "opengl"});
+        out.push_back({"ppsspp_backend", vulkan ? "vulkan" : "opengl"});
         // Desktop renderer choice: GPU (OpenGL context from hw_render_win.h) or PPSSPP's software renderer.
         out.push_back({"ppsspp_software_rendering", wantsSoftware(user) ? "enabled" : "disabled"});
         out.push_back({"ppsspp_skip_buffer_effects", "disabled"});
         out.push_back({"ppsspp_auto_frameskip", "disabled"});
     }
 
-    std::string ps1Renderer = wantsGles(user) ? "OpenGL" : "Software";
+    // vulkan=false with a Vulkan choice = the fallback after Vulkan failed: OpenGL, not the slow software renderer.
+    std::string ps1Renderer = vulkan ? "Vulkan" : (wantsGles(user) || wantsVulkan(user)) ? "OpenGL" : "Software";
     if (has(core, "swanstation")) addBoth(out, "swanstation", "GPU", "Renderer", ps1Renderer);
     if (has(core, "duckstation")) addBoth(out, "duckstation", "GPU", "Renderer", ps1Renderer);
 

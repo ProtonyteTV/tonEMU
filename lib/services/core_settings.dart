@@ -95,6 +95,12 @@ class CoreSettings {
 
   static bool get _ios => defaultTargetPlatform == TargetPlatform.iOS;
 
+  static bool get _windows => defaultTargetPlatform == TargetPlatform.windows;
+
+  /// Windows: the native side drives the core's own Vulkan renderer (hw_render_vk.h). It only looks for
+  /// "vulkan" in the value. If Vulkan cannot start it retries on OpenGL by itself.
+  static const rendererVulkanWindows = 'Vulkan';
+
   /// Graphics API keys of the 3DS core. Hidden on Android (forced there), but real choices on iOS now:
   /// Vulkan through MoltenVK, or Software as the fallback.
   static const _graphicsApiKeys = {'azahar_graphics_api', 'citra_graphics_api'};
@@ -126,11 +132,25 @@ class CoreSettings {
     // Windows / macOS: PPSSPP runs on the GPU (OpenGL) by default, or fully in software.
     // On Android PPSSPP always runs on OpenGL ES, so it has no choice there.
     if (_desktop && c.contains('ppsspp')) {
+      return CoreOption(
+        key: rendererKey,
+        current: rendererHardware,
+        label: 'Renderer (restart game to apply)',
+        values: [
+          rendererHardware,
+          rendererSoftware,
+          if (_windows) rendererVulkanWindows,
+        ],
+      );
+    }
+    // Windows 3DS (Azahar / Citra): OpenGL, or Vulkan. The raw azahar_graphics_api option stays hidden; the
+    // native side sets it from this choice and falls back to OpenGL if Vulkan cannot start.
+    if (_windows && (c.contains('azahar') || c.contains('citra'))) {
       return const CoreOption(
         key: rendererKey,
         current: rendererHardware,
         label: 'Renderer (restart game to apply)',
-        values: [rendererHardware, rendererSoftware],
+        values: [rendererHardware, rendererVulkanWindows],
       );
     }
     if (!c.contains('swanstation') && !c.contains('duckstation')) return null;
@@ -140,7 +160,11 @@ class CoreSettings {
       key: rendererKey,
       current: rendererSoftware,
       label: 'Renderer (restart game to apply)',
-      values: [rendererSoftware, _desktop ? rendererHardware : rendererGles],
+      values: [
+        rendererSoftware,
+        _desktop ? rendererHardware : rendererGles,
+        if (_windows) rendererVulkanWindows,
+      ],
     );
   }
 

@@ -1,4 +1,4 @@
-# ───────────── SECRETS: never commit these ─────────────
+3.# ───────────── SECRETS: never commit these ─────────────
 android/key.properties
 android/local.properties
 *.jks
@@ -109,3 +109,4 @@ saturn_bios.bin
 __pycache__/
 *.pyc
 *.patch
+*.zip

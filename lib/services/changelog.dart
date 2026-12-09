@@ -36,6 +36,28 @@ class ChangelogEntry {
 /// only applies to one build (Windows and iOS each have their own "Initial release").
 const List<ChangelogEntry> kChangelog = [
   // ───────────── iOS ─────────────
+  ChangelogEntry('27.2', 'Fast forward, sound and renderer fixes', [
+    'Fast forward now works properly with the Vulkan renderer (Nintendo 3DS, and PlayStation / PSP when set to Vulkan). The picture no longer freezes or stutters while it is on.',
+    'Fast forward now keeps its sound. The audio plays faster, with a higher pitch, in time with the game, and returns to normal when you let go.',
+    'Continue where you left off now works after you change the renderer (Software, OpenGL ES or Vulkan), and after a game falls back to a safer renderer because one could not start. Auto-saves and save states no longer get refused when only the renderer changed.',
+    'Saves made by the previous version still load with the renderer they were made with.',
+    'The fast-forward button now shows the current speed (2x, 3x, 4x), gives a light tap of haptic feedback when you use it, and remembers the speed you picked in the Playback menu for the rest of the game.',
+  ], platform: ChangelogPlatform.ios),
+  ChangelogEntry('27.2', 'Icon fix and fast-forward improvements', [
+    'Fixed the app icon showing as a white icon instead of the real tonEMU icon.',
+    'The fast-forward button now shows the current speed (2x, 3x, 4x), gives a light tap of haptic feedback when you use it, and remembers the speed you picked in the Playback menu for the rest of the game.',
+  ], platform: ChangelogPlatform.android),
+  ChangelogEntry('27.2', 'Vulkan, fixes and quality of life', [
+    'Vulkan is now available for PlayStation, PSP and Nintendo 3DS (Settings \u2192 Renderer, then restart the game). If Vulkan cannot start on your PC, the game starts on OpenGL instead.',
+    'The game now shows which renderer it really started with (Vulkan with your graphics card name, OpenGL or Software) when it starts.',
+    'The screen no longer turns off or starts the screen saver while you play with a gamepad.',
+    'Fast forward now keeps its sound. The audio plays faster, with a higher pitch, in time with the game, and returns to normal when you let go.',
+    'Continue where you left off now works: the save state size was never reported, so resuming from the auto-save waited and never resumed, and jedTimeMachine never took a snapshot.',
+    'Fixed wrong colours in some games that started right after another game.',
+    'If a core crashes or shuts itself down, the game now closes cleanly instead of freezing on the last picture.',
+    'Fixed a small leak when saving screenshots.',
+    'The fast-forward button now shows the current speed (2x, 3x, 4x) and remembers the speed you picked in the Playback menu for the rest of the game.',
+  ], platform: ChangelogPlatform.windows),
   ChangelogEntry('27.1', 'Initial release', [
     'Welcome to tonEMU for iPhone and iPad: a multi-system emulator with one game library, one set of controls and one save system.',
     '16 systems, each on its own libretro core: NES, Super Nintendo, Nintendo 64, Game Boy, Game Boy Color, Game Boy Advance, Nintendo DS, Nintendo 3DS, PlayStation, PSP, Master System, Game Gear, Genesis / Mega Drive, Saturn (experimental), Pokémon Mini and WonderSwan / Color.',

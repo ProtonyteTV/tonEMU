@@ -29,6 +29,8 @@ bool isSaturn(const std::string& core);
 extern const char* const RENDERER_KEY; // "xemu_renderer": app-level, never forwarded to the core
 bool wantsGles(const OptionMap& user);
 bool wantsSoftware(const OptionMap& user); // app-level renderer = "Software" (PPSSPP on desktop)
+bool wantsVulkan(const OptionMap& user);   // app-level renderer contains "Vulkan"
+bool supportsVulkan(const std::string& core); // cores with a Vulkan renderer that tonEMU drives: PS1, PSP, 3DS
 
 bool requiresRestart(const std::string& key);
 /** Value that is safe to send to the core, or nullopt to drop the option. */
@@ -40,7 +42,7 @@ std::vector<Variable> screenLayout(const std::string& core, const std::string& l
 
 /** Core defaults -> user overrides -> forced backends -> layout -> region -> BIOS boot override. */
 std::vector<Variable> initial(const std::string& core, const std::string& layout,
-                              const OptionMap& user, bool bootBios = false);
+                              const OptionMap& user, bool bootBios = false, bool vulkan = false);
 
 } // namespace core_options
 } // namespace tonemu

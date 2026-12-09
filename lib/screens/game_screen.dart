@@ -227,6 +227,9 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
   double? _shoulderTopPx;
 
   int _fastForwardSpeed = 1;
+  /// The speed last picked in the Playback menu. The fast-forward button uses it for the rest of the game,
+  /// so picking 4x once does not mean going back to the Settings speed on every tap. 0 = use the setting.
+  int _ffToggleSpeed = 0;
   int _slot = 1;
   bool _muted = false;
   bool _hideControls = false;
@@ -958,6 +961,11 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
       _onBatteryLow();
       return;
     }
+    if (key == 'coreStopped') {
+      // The core crashed or shut itself down: the picture would freeze on its last frame forever.
+      if (!_quitting && mounted) unawaited(_quit());
+      return;
+    }
     if (key == 'focusLost') {
       _enterAutoPause();
       return;
@@ -998,10 +1006,11 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
   void _toggleFastForward() {
     setState(
       () => _fastForwardSpeed = _fastForwardSpeed == 1
-          ? _settings.fastForwardSpeed
+          ? (_ffToggleSpeed > 1 ? _ffToggleSpeed : _settings.fastForwardSpeed)
           : 1,
     );
     EmulatorBridge.setFastForward(_fastForwardSpeed);
+    if (_haptics) HapticFeedback.selectionClick();
     _toast(
       _fastForwardSpeed == 1
           ? 'Normal speed'
@@ -2711,6 +2720,7 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
                 options: const {1: '1x', 2: '2x', 3: '3x', 4: '4x'},
                 onChanged: (v) {
                   setSheet(() => _fastForwardSpeed = v);
+                  if (v > 1) _ffToggleSpeed = v;
                   EmulatorBridge.setFastForward(v);
                 },
               ),
@@ -3214,7 +3224,13 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
     required VoidCallback onTap,
     bool active = false,
     Color accent = const Color(0xFF0A84FF),
+    String? badge,
   }) {
+    final icn = Icon(
+      icon,
+      size: 19,
+      color: active ? Colors.white : Colors.white.withValues(alpha: 0.88),
+    );
     return Tooltip(
       message: tooltip,
       child: GestureDetector(
@@ -3225,11 +3241,38 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
           borderRadius: 20,
           active: active,
           accent: accent,
-          child: Icon(
-            icon,
-            size: 19,
-            color: active ? Colors.white : Colors.white.withValues(alpha: 0.88),
-          ),
+          child: badge == null
+              ? icn
+              : Stack(
+                  clipBehavior: Clip.none,
+                  alignment: Alignment.center,
+                  children: [
+                    icn,
+                    Positioned(
+                      right: -9,
+                      bottom: -9,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: accent,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          badge,
+                          style: const TextStyle(
+                            color: Colors.black,
+                            fontSize: 9,
+                            fontWeight: FontWeight.w800,
+                            height: 1.1,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
         ),
       ),
     );
@@ -3455,6 +3498,9 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
                         icon: Icons.fast_forward,
                         tooltip: 'Fast-forward',
                         active: _fastForwardSpeed > 1,
+                        badge: _fastForwardSpeed > 1
+                            ? '${_fastForwardSpeed}x'
+                            : null,
                         accent: const Color(0xFF00E5FF),
                         onTap: _toggleFastForward,
                       ),
@@ -3839,6 +3885,13 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
     });
   }
 
+  /// Tells which renderer the game really started with (it can fall back from Vulkan to OpenGL).
+  Future<void> _announceRenderer() async {
+    final name = await EmulatorBridge.getRenderer();
+    if (name == null || !mounted || _quitting) return;
+    _toast('Renderer: $name');
+  }
+
   Future<void> _startDesktopGame(Map<String, dynamic> params) async {
     try {
       final id = await EmulatorBridge.startGame({
@@ -3859,6 +3912,7 @@ class _GameScreenState extends State<GameScreen> with WidgetsBindingObserver {
       }
       setState(() => _desktopTex = id);
       _startDesktopAspectWatch();
+      unawaited(_announceRenderer());
     } on PlatformException catch (e) {
       // _desktopStarting stays true: a failed core must not be retried on every rebuild.
       if (mounted)

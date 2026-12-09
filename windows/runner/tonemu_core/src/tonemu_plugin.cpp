@@ -185,7 +185,10 @@ bool SaveImage(const fs::path& path, const std::vector<uint8_t>& rgba, int w, in
             if (!jpg) d[3] = 255;
         }
     }
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); // harmless if Flutter already did it
+    struct ComScope {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); // S_FALSE / RPC_E_CHANGED_MODE: fine, WIC still works
+        ~ComScope() { if (SUCCEEDED(hr)) CoUninitialize(); }
+    } comScope;
     ComPtr<IWICImagingFactory> f;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)))) return false;
     std::error_code ec;
@@ -362,6 +365,7 @@ struct TonEmuPlugin::Impl {
             const std::string& mn = c.method_name();
             if (mn == "startGame") { RequestStart(c, std::move(r)); return; }            // answered when the load is done
             if (mn == "saveState" || mn == "loadState") { RequestState(c, std::move(r), mn == "saveState"); return; }
+            if (mn == "stateSize") { RequestStateSize(std::move(r)); return; }           // asked on the emulation thread
             if (mn == "takeScreenshot") { RequestScreenshot(c, std::move(r)); return; }  // both: answered from a background thread
             OnceResult once(std::move(r));
             try { Handle(c, &once); }
@@ -661,6 +665,7 @@ struct TonEmuPlugin::Impl {
 
     // ───────────── game lifecycle ─────────────
     void StopGame() {
+        SetThreadExecutionState(ES_CONTINUOUS);   // let the screen sleep again (UI thread, same one that set it)
         gameActive = false; pauseGate = false;
         if (loading) { ++startGen; return; }  // the load worker owns the host: it is cancelled, OnLoadDone() tears it down
         notifierRun = false; if (notifier.joinable()) notifier.join();
@@ -692,6 +697,22 @@ struct TonEmuPlugin::Impl {
                 q->post([result, ok] { result->Success(EncodableValue(ok)); });
             };
             if (save) host.saveStateAsync(path, reply); else host.loadStateAsync(path, reply);
+        } catch (const std::exception& e) {
+            result->Error("native_error", e.what());
+        } catch (...) {
+            result->Error("native_error", "unexpected native error");
+        }
+    }
+
+    /** Dart: EmulatorBridge.stateSize(). Without this the call was "not implemented" -> 0 forever, so the
+     *  resume-from-autosave wait loop spun for 120 s and jedTimeMachine never took a snapshot. */
+    void RequestStateSize(std::unique_ptr<Result> r) {
+        auto result = std::make_shared<OnceResult>(std::move(r));
+        try {
+            if (loading) { result->Success(EncodableValue(int64_t(0))); return; }
+            host.stateSizeAsync([q = ui, result](size_t n) {
+                q->post([result, n] { result->Success(EncodableValue((int64_t)n)); });
+            });
         } catch (const std::exception& e) {
             result->Error("native_error", e.what());
         } catch (...) {
@@ -816,10 +837,12 @@ struct TonEmuPlugin::Impl {
 
         system_profile::apply(q.core, dirs.system, dirs.saves, q.nickname, q.month, q.day);
         if (cancelled()) return false;
+        // One start attempt. vulkan = true asks the PS1 / PSP core for its Vulkan renderer.
+        auto attempt = [&](bool vulkan) -> bool {
         if (!host.loadCore(dll, dirs, err)) return false;
         if (cancelled()) return false;
 
-        for (auto& v : core_options::initial(host.coreName(), q.layout, q.options, q.bootBios))
+        for (auto& v : core_options::initial(host.coreName(), q.layout, q.options, q.bootBios, vulkan))
             host.setVariable(v.key, v.value);
 
         // "<rom file name>.<core>.srm", e.g. saves/Game.gba.mgba.srm (same shape the old Android folder used)
@@ -831,6 +854,17 @@ struct TonEmuPlugin::Impl {
         fs::path sram = dirs.saves / Path(romName + "." + coreShort + ".srm");
         if (cancelled()) return false;
         return host.loadGame(Path(q.rom), sram, err);   // the long part; releases the GL context on every path
+        };
+
+        if (core_options::wantsVulkan(q.options) && core_options::supportsVulkan(q.core)) {
+            if (attempt(true)) return true;
+            if (cancelled()) return false;
+            // Old GPU / driver without a usable Vulkan: the game still starts, on OpenGL.
+            OutputDebugStringA(("[tonEMU] Vulkan start failed (" + *err + "): retrying with OpenGL\n").c_str());
+            fputs(("[tonEMU] Vulkan start failed (" + *err + "): retrying with OpenGL\n").c_str(), stderr);
+            err->clear();
+        }
+        return attempt(false);
     }
 
     /** UI thread, from kMsgLoadDone. The worker is finished with `host` by now. */
@@ -854,6 +888,9 @@ struct TonEmuPlugin::Impl {
                 ++gameGen;
                 pauseGate = false;
                 gameActive = true;
+                // A gamepad does not count as user activity for Windows: without this the screen saver / display
+                // sleep kicks in during long gamepad-only sessions.
+                SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
                 host.start();
                 audio.start(host);
                 if (result) result->Success(EncodableValue(textureId));
@@ -874,7 +911,7 @@ struct TonEmuPlugin::Impl {
     // Calls that read or change game state the load worker is still building (coreName_, tasks, paused_ ...):
     // answered with a harmless default while loading, so they cannot race with it or leak into the new game.
     static bool NeedsLoadedGame(const std::string& m) {
-        static const char* const names[] = { "getFrameAspect", "setScreenLayout", "setPaused", "setFastForward", "setMuted",
+        static const char* const names[] = { "getFrameAspect", "getRenderer", "setScreenLayout", "setPaused", "setFastForward", "setMuted",
                                              "resetGame", "setCheats", "applyCheat", "setCoreOptions" };
         for (const char* n : names) if (m == n) return true;
         return false;
@@ -907,6 +944,7 @@ struct TonEmuPlugin::Impl {
             double fa = dual ? host.frameAspect() : (host.hasFrame() ? host.aspect() : 0.0);
             if (fa > 0) r->Success(EncodableValue(fa)); else r->Success();
         }
+        else if (m == "getRenderer") r->Success(EncodableValue(host.isRunning() ? host.rendererName() : std::string()));
         else if (m == "isReady") ok(host.isRunning() && host.hasFrame());
         else if (m == "getVideoAspect") { if (host.hasFrame()) r->Success(EncodableValue(host.aspect())); else r->Success(); }
         else if (m == "hasGamepad") ok(Impl::AnyPad());

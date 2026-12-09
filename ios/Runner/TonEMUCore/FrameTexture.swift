@@ -12,6 +12,13 @@ final class FrameTexture: NSObject, FlutterTexture {
     private var pool: CVPixelBufferPool?
     private var poolW = 0, poolH = 0
 
+    /// OpenGL ES cores finish their picture on the GPU. A CPU read of that buffer right after glFlush can see a black or
+    /// half-drawn frame, so a snapshot asks the emulation thread for one glFinish and waits (briefly) for it.
+    private var gpuFrames = false                 // set by GLBridge on its first present
+    private var finishRequested = false
+    private var finishDone: DispatchSemaphore?
+    private var frameSeq = 0                      // counts shown pictures (software, OpenGL ES and Vulkan)
+
     /// Flutter's raster thread asks for the newest frame.
     func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
         lock.lock(); defer { lock.unlock() }
@@ -44,13 +51,66 @@ final class FrameTexture: NSObject, FlutterTexture {
     /// texture already shows means screenshots and save-state thumbnails also work for OpenGL ES cores,
     /// whose frames never exist on the CPU otherwise.
     func snapshotImage() -> CGImage? {
-        lock.lock(); let buf = latest; lock.unlock()
-        guard let b = buf else { return nil }
+        // GL core: let the next frame be finished on the GPU first (max 250 ms; a paused game keeps the last frame).
+        lock.lock()
+        let gl = gpuFrames
+        var sem: DispatchSemaphore?
+        if gl && !finishRequested {
+            sem = DispatchSemaphore(value: 0)
+            finishDone = sem; finishRequested = true
+        }
+        lock.unlock()
+        if let sem = sem, sem.wait(timeout: .now() + 0.25) == .timedOut {
+            lock.lock(); finishRequested = false; finishDone = nil; lock.unlock()
+        }
+        // No picture shown yet (a Vulkan core publishes nothing until its first finished frame): wait for one.
+        guard var b = waitForLatest(seconds: 0.3) else { return nil }
+        var (img, blank) = FrameTexture.copy(b)
+        if blank {
+            // An all-black picture is what a Vulkan readback gives right after start, a resize or a skipped frame.
+            // Give the core a few frames to draw something real; a genuinely black game screen is kept as it is.
+            lock.lock(); let seq0 = frameSeq; lock.unlock()
+            let deadline = Date().addingTimeInterval(0.3)
+            while blank && Date() < deadline {
+                usleep(25_000)
+                lock.lock(); let seq = frameSeq; let cur = latest; lock.unlock()
+                if seq != seq0, let c = cur {
+                    b = c
+                    (img, blank) = FrameTexture.copy(b)
+                    if !blank { break }
+                }
+            }
+        }
+        return img
+    }
+
+    private func waitForLatest(seconds: Double) -> CVPixelBuffer? {
+        let deadline = Date().addingTimeInterval(seconds)
+        while true {
+            lock.lock(); let buf = latest; lock.unlock()
+            if let b = buf { return b }
+            if Date() >= deadline { return nil }
+            usleep(20_000)
+        }
+    }
+
+    /// Copies a pixel buffer into its own CGImage and reports whether the sampled pixels are all black.
+    private static func copy(_ b: CVPixelBuffer) -> (CGImage?, Bool) {
         CVPixelBufferLockBaseAddress(b, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(b) else { return nil }
-        return FrameTexture.makeImage(pixels: UnsafeRawPointer(base), width: CVPixelBufferGetWidth(b),
-                                      height: CVPixelBufferGetHeight(b), bytesPerRow: CVPixelBufferGetBytesPerRow(b))
+        guard let base = CVPixelBufferGetBaseAddress(b) else { return (nil, false) }
+        let w = CVPixelBufferGetWidth(b), h = CVPixelBufferGetHeight(b), pitch = CVPixelBufferGetBytesPerRow(b)
+        guard w > 0, h > 0 else { return (nil, false) }
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        var blank = true
+        outer: for gy in 0..<16 {
+            let row = bytes + min(h - 1, gy * h / 16) * pitch
+            for gx in 0..<16 {
+                let px = row + min(w - 1, gx * w / 16) * 4
+                if px[0] != 0 || px[1] != 0 || px[2] != 0 { blank = false; break outer }
+            }
+        }
+        return (FrameTexture.makeImage(pixels: UnsafeRawPointer(base), width: w, height: h, bytesPerRow: pitch), blank)
     }
 
     /// BGRA pixels -> a CGImage that owns its own copy (the source memory may be reused right after).
@@ -117,9 +177,18 @@ final class FrameTexture: NSObject, FlutterTexture {
         return s
     }
 
+    /// GLBridge, emulation thread, before it blits: true when a snapshot is waiting for a glFinish.
+    fileprivate func markGpuFrames() { lock.lock(); gpuFrames = true; lock.unlock() }
+    fileprivate func finishWanted() -> Bool { lock.lock(); defer { lock.unlock() }; return finishRequested }
+    /// GLBridge, after glFinish and present: wakes the waiting snapshot.
+    fileprivate func finishDoneSignal() {
+        lock.lock(); let s = finishDone; finishDone = nil; finishRequested = false; lock.unlock()
+        s?.signal()
+    }
+
     /// Shows a finished buffer (software or GPU).
     func present(_ buf: CVPixelBuffer) {
-        lock.lock(); latest = buf; lock.unlock()
+        lock.lock(); latest = buf; frameSeq += 1; lock.unlock()
         registry?.textureFrameAvailable(textureId)
     }
 
@@ -248,8 +317,11 @@ final class GLBridge {
         glBlitFramebuffer(0, 0, w, h, 0, flip ? h : 0, w, flip ? 0 : h,
                           GLbitfield(GL_COLOR_BUFFER_BIT), GLenum(GL_NEAREST))
         glBindFramebuffer(GLenum(GL_FRAMEBUFFER), coreFbo)   // leave the core's target bound, as it expects
-        glFlush()
+        tex.markGpuFrames()
+        let wantFinish = tex.finishWanted()
+        if wantFinish { glFinish() } else { glFlush() }       // glFinish only when a snapshot / thumbnail is waiting
         tex.present(buf)
+        if wantFinish { tex.finishDoneSignal() }
         CVOpenGLESTextureCacheFlush(cache, 0)
     }
 

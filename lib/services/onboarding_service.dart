@@ -111,14 +111,32 @@ class OnboardingService {
       _log('up to date (seen=$seen): nothing to show');
       return;
     }
-    final entries = changelogSince(seen, kAppVersion);
+    var entries = changelogSince(seen, kAppVersion);
+    // A version bump without a changelog entry for this platform used to show nothing at all. Show the
+    // newest entry this platform has instead, so an update is never silent.
+    if (entries.isEmpty) entries = visibleChangelog().take(1).toList();
+    // The screen is gone (the player already left the library): do NOT mark it as seen, so it shows next launch.
+    if (!context.mounted) {
+      _log('update from ${seen ?? 'unknown'}: no screen to show on, will retry next launch');
+      return;
+    }
     // Record first: a crash or a swipe-away must not make the sheet reappear forever.
     await p.setString(_seenKey, kAppVersion);
     _log(
       'update from ${seen ?? 'unknown'}: ${entries.length} changelog entries',
     );
-    if (entries.isEmpty || !context.mounted) return;
-    await showWhatsNew(context, entries);
+    if (entries.isEmpty) return;
+    try {
+      await showWhatsNew(context, entries);
+    } catch (e, st) {
+      // The sheet could not be shown: forget the mark so the next launch tries again.
+      _log('showWhatsNew failed, will retry next launch: $e\n$st');
+      if (seen == null) {
+        await p.remove(_seenKey);
+      } else {
+        await p.setString(_seenKey, seen);
+      }
+    }
   }
 
   Future<void> _runSetup(BuildContext context) => Navigator.of(context).push(

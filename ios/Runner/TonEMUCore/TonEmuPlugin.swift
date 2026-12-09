@@ -525,7 +525,10 @@ final class TonEmuPlugin: NSObject, FlutterPlugin {
                 lh_free(pixels)
             }
         }
-        guard let cgImage = cg else { return false }
+        guard let cgImage = cg else {
+            fputs("[tonEMU] screenshot: no picture yet (no frame shown, nothing from the C host)\n", stderr)
+            return false
+        }
         let w = cgImage.width, hgt = cgImage.height
         var image = UIImage(cgImage: cgImage)
         if maxWidth > 0 && w > maxWidth {
@@ -536,8 +539,9 @@ final class TonEmuPlugin: NSObject, FlutterPlugin {
         }
         let lower = path.lowercased()
         let data = (lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg")) ? image.jpegData(compressionQuality: 0.85) : image.pngData()
-        guard let d = data else { return false }
-        return (try? d.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil
+        guard let d = data else { fputs("[tonEMU] screenshot: could not encode the image\n", stderr); return false }
+        do { try d.write(to: URL(fileURLWithPath: path), options: .atomic); return true }
+        catch { fputs("[tonEMU] screenshot: could not write \(path): \(error)\n", stderr); return false }
     }
 
     // MARK: - phone info, clock, lifecycle

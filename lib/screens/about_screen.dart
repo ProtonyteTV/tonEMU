@@ -10,7 +10,7 @@ import '../services/theme_service.dart';
 import '../widgets/settings_kit.dart';
 
 const String kAppName = 'tonEMU';
-const String kAppVersion = '27.1';
+const String kAppVersion = '27.2';
 const String kContactEmail = 'jedplatforms@gmail.com';
 
 /// Public source-code page of tonEMU (the GPL cores require the source to be offered). The
